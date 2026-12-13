@@ -112,13 +112,13 @@ The SonarQube project key is read from `projectKey` in `<sonar-root>/sonar-proje
 ## Main Steps
 
 1. **prepare**: Detects project type, version and Sonar project key; sets outputs for later jobs.
-2. **scan-code**: Runs only when `sonar-token` is provided. Restores the coverage report when `coverage-artifact` is set (see `test.yaml`), sets up Java 21 and runs the SonarQube scan from `sonar-root`:
+2. **scan-code**: Runs only when `sonar-token` is provided, after **build** (also when build failed), so it can use coverage from `test-target`. Restores coverage from `test-target` or from `coverage-artifact` (see `test.yaml`), sets up Java 21 and runs the SonarQube scan from `sonar-root`:
    - .NET: `dotnet-sonarscanner`
    - Java: `sonar-maven-plugin` via `mvn verify`
    - Others: `sonarqube-scan-action` using `sonar-scanner-version`
 
    Then fetches and prints the quality gate result and, if `test-report-path` is set, publishes the unit test report.
-3. **build**: Builds the Docker image with buildx (passing `FRAMEWORK_VERSION` and any `build-args`). If `scan-security` is set, runs Trivy filesystem (vulnerabilities + secrets) and image scans at the given severities and publishes the output to the job summary. Finally pushes the image to the registry.
+3. **build**: If `test-target` is set, first runs the tests in the Dockerfile (see [Tests in the Dockerfile](#tests-in-the-dockerfile-test-target)); failing tests stop the job before the image is built. Then builds the Docker image with buildx (passing `FRAMEWORK_VERSION` and any `build-args`). If `scan-security` is set, runs Trivy filesystem (vulnerabilities + secrets) and image scans at the given severities and publishes the output to the job summary. Finally pushes the image to the registry.
 
 ## Inputs
 
@@ -140,7 +140,9 @@ The SonarQube project key is read from `projectKey` in `<sonar-root>/sonar-proje
 | sonar-scanner-version | No       | 8.5.0.16571                                   | Sonar scanner version (generic scan only)        |
 | tag-suffix            | No       | (empty)                                       | Suffix added to the image tag, e.g. `-SEED` results in: `providus/tenant-service:1.0-abc1234-SEED` |
 | test-report-path      | No       | (empty)                                       | Path to test report files; test report is published only when set, e.g. `target/surefire-reports/**/TEST-*.xml` |
-| test-report-type      | No       | (empty)                                       | Type of test report files (`dorny/test-reporter` reporter), e.g. `java-junit` |
+| test-report-type      | No       | (empty)                                       | Type of test report files (`dorny/test-reporter` reporter), e.g. `java-junit`; for `test-report-path` and `test-target` |
+| test-target           | No       | (empty)                                       | Dockerfile stage with the test results; runs the tests before the image build, see below |
+| test-report-name      | No       | Test report                                   | Name of the published report (check run) for `test-target` |
 | coverage-artifact     | No       | (empty)                                       | Coverage artifact to restore (to the paths the tests wrote it to) before the SonarQube scan; use `test.yaml`'s `coverage-artifact` output |
 
 ## Outputs
@@ -178,9 +180,62 @@ jobs:
       sonar-token: ${{ secrets.SONAR_TOKEN }}
 ```
 
+## Tests in the Dockerfile (`test-target`)
+
+The tests run inside the image build, in the same environment as the service, and the dependencies are installed once for both. The Dockerfile gets a `test` stage that runs the tests and a `FROM scratch` stage that holds only the results, in this layout:
+
+| Path         | Content                                                                 |
+|--------------|-------------------------------------------------------------------------|
+| `/exit-code` | Exit status of the test command (required)                              |
+| `/reports/`  | Test reports, published with `test-report-type` (`**/*.xml`)            |
+| `/coverage/` | Coverage reports, restored into `sonar-root` (same relative paths) for the SonarQube scan |
+
+The `build` job builds `test-target` with `--output type=local`, publishes the reports, uploads the coverage and fails if `exit-code` is not `0`. The image build that follows uses the same builder and reuses all shared layers. The tests are not in the image as long as the service stage is the **last** stage (the default target) and does not copy from `test`.
+
+```dockerfile
+FROM python:3.11-slim AS base
+# ... dependencies and application code
+
+FROM base AS test
+COPY tests/ ./tests/
+# Record the exit code instead of failing the RUN, so the reports are still exported.
+RUN mkdir -p /out/reports /out/coverage \
+  && { pytest tests/unit --junitxml=/out/reports/junit.xml --cov=. --cov-report=xml:/out/coverage/coverage.xml; \
+       echo $? > /out/exit-code; }
+
+FROM scratch AS test-results
+COPY --from=test /out /
+
+FROM base AS runtime          # last stage: the image that is pushed
+CMD ["uvicorn", "main:app"]
+```
+
+```yaml
+jobs:
+  build:
+    uses: shared-github/.github/workflows/build.yaml@main
+    permissions:
+      contents: read
+      checks: write           # publishes the test report
+      pull-requests: write    # SonarQube quality gate comment
+    with:
+      image-name: providus/tenant-api
+      app-name: tenant-api
+      dockerfile: services/api/Dockerfile
+      sonar-root: services/api
+      test-target: test-results
+      test-report-type: python-xunit
+      test-report-name: Unit tests
+    secrets:
+      cr-pass: ${{ secrets.CR_PASS }}
+      sonar-token: ${{ secrets.SONAR_TOKEN }}
+```
+
+With `sonar.python.coverage.reportPaths=coverage.xml` in `services/api/sonar-project.properties`. Run the same locally with `docker buildx build --target test-results --output type=local,dest=test-output -f services/api/Dockerfile .`
+
 # Test Workflow (`test.yaml`)
 
-This reusable workflow runs unit tests on its own, without building an image, so it can run on pull requests and gate `build.yaml` on pushes (`needs: test`). It works for any stack through `setup-command` / `test-command`; Python, Node.js and Java toolchains are installed on request.
+For containerized services, prefer [tests in the Dockerfile](#tests-in-the-dockerfile-test-target). This reusable workflow runs unit tests on the runner, without building an image (libraries, repositories without a Dockerfile), so it can run on pull requests and gate `build.yaml` on pushes (`needs: test`). It works for any stack through `setup-command` / `test-command`; Python, Node.js and Java toolchains are installed on request.
 
 ## Main Steps
 

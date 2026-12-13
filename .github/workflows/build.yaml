@@ -73,7 +73,17 @@ on:
         required: false
         type: string
         default: ""
-        description: "Type of test report files"
+        description: "dorny/test-reporter reporter for test-report-path and test-target reports, e.g. python-xunit, jest-junit, java-junit"
+      test-target:
+        required: false
+        type: string
+        default: ""
+        description: "Dockerfile stage that holds the test results (exit-code, reports/, coverage/); built and checked before the image build"
+      test-report-name:
+        required: false
+        type: string
+        default: "Test report"
+        description: "Name of the published test report (check run) for test-target"
       coverage-artifact:
         required: false
         type: string
@@ -165,15 +175,26 @@ jobs:
             echo "sonar_project=$(grep projectKey ${{ inputs.sonar-root }}/sonar-project.properties|cut -d\= -f2-)" >> $GITHUB_OUTPUT
           fi
 
+  # Waits for build, which runs the test-target tests and uploads their coverage.
+  #   Runs even when build fails (tests failed), so Sonar still gets the results.
   scan-code:
     runs-on: ${{ inputs.runner-label }}
-    needs: [prepare]
-    if: ${{ needs.prepare.outputs.sonar }}
+    needs: [prepare, build]
+    if: ${{ !cancelled() && needs.prepare.outputs.sonar }}
     steps:
 
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+
+      # test-target: coverage/ from the Dockerfile's test results, restored into sonar-root.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333   # v8.0.2
+        name: "Download test-target coverage"
+        if: ${{ inputs.test-target != '' }}
+        continue-on-error: true
+        with:
+          name: test-coverage-${{ inputs.app-name }}
+          path: ${{ inputs.sonar-root }}
 
       # test.yaml uploads reports with their paths from the repository root, so
       #   they land where the tests wrote them and sonar.*.reportPaths match a local run.
@@ -323,12 +344,68 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Build args:"; printf '%s' "$BUILD_ARGS" | tr ';' '\n' | sed 's/^/  /'
 
+      # Logged in first so base image pulls are authenticated (Docker Hub rate limits).
       - uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121  # v4
         name: "Login to ${{ inputs.cr-host }}"
         with:
           registry: ${{ inputs.cr-host }}
           username: ${{ inputs.cr-login }}
           password: ${{ secrets.cr-pass }}
+
+      # Builds only the test-target stage and exports its files. Same builder as the image
+      #   build below, which then reuses every shared layer instead of rebuilding it.
+      - uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7
+        name: "Run tests (${{ inputs.test-target }})"
+        if: ${{ inputs.test-target != '' }}
+        env:
+          DOCKER_BUILD_SUMMARY: false
+          DOCKER_BUILD_RECORD_UPLOAD: false
+        with:
+          context: ${{ inputs.build-context }}
+          file: ${{ inputs.dockerfile }}
+          target: ${{ inputs.test-target }}
+          push: false
+          build-args: |
+            FRAMEWORK_VERSION=${{ needs.prepare.outputs.framework_version }}
+            ${{ steps.build-args.outputs.value }}
+          cache-from: type=gha
+          outputs: type=local,dest=test-output
+          platforms: linux/amd64
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7.0.2
+        name: "Upload test coverage"
+        if: ${{ !cancelled() && inputs.test-target != '' && needs.prepare.outputs.sonar }}
+        with:
+          name: test-coverage-${{ inputs.app-name }}
+          path: test-output/coverage/
+          if-no-files-found: ignore
+          retention-days: 1
+
+      # Needs checks: write on the calling job when the default GITHUB_TOKEN is read-only.
+      #   fail-on-error is off: the exit-code check below is the one place tests fail the job.
+      - name: "Show Unit Test report"
+        if: ${{ !cancelled() && inputs.test-target != '' && inputs.test-report-type != '' }}
+        uses: dorny/test-reporter@a43b3a5f7366b97d083190328d2c652e1a8b6aa2     # v3
+        with:
+          name: ${{ inputs.test-report-name }}
+          path: test-output/reports/**/*.xml
+          reporter: ${{ inputs.test-report-type }}
+          fail-on-error: false
+          fail-on-empty: false
+
+      - name: "Check test result"
+        if: ${{ inputs.test-target != '' }}
+        run: |
+          if [[ ! -f test-output/exit-code ]]; then
+            echo "::error::Stage '${{ inputs.test-target }}' has no exit-code file; it must export the test command's exit status as /exit-code"
+            exit 1
+          fi
+          code=$(tr -d '[:space:]' < test-output/exit-code)
+          if [[ "$code" != 0 ]]; then
+            echo "::error::Unit tests failed (exit code $code); the image is not built or pushed"
+            exit 1
+          fi
+          echo "Unit tests passed"
 
       - uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7
         name: "Build image"
