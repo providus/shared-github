@@ -1,0 +1,262 @@
+name: Test
+
+on:
+  workflow_call:
+    inputs:
+      test-command:
+        required: true
+        type: string
+        description: "Command that runs the unit tests, e.g. pytest tests/unit --junitxml=test-results/junit.xml, npm test, mvn -B test"
+      setup-command:
+        required: false
+        type: string
+        default: ""
+        description: "Command that installs test dependencies, run before test-command, e.g. pip install -r requirements.txt, npm ci"
+      working-directory:
+        required: false
+        type: string
+        default: "."
+        description: "Directory where setup-command and test-command run, relative to the repository root"
+      python-version:
+        required: false
+        type: string
+        default: ""
+        description: "Python version to install with actions/setup-python, e.g. 3.11; empty uses the runner's Python"
+      python-cache:
+        required: false
+        type: string
+        default: "auto"
+        description: "Dependency cache with python-version: auto (pip when requirements*.txt or pyproject.toml exists), pip or none"
+      node-version:
+        required: false
+        type: string
+        default: ""
+        description: "Node.js version to install with actions/setup-node, e.g. 22; empty uses the runner's Node.js"
+      node-cache:
+        required: false
+        type: string
+        default: "auto"
+        description: "Dependency cache with node-version: auto (from the lockfile), npm, yarn, pnpm or none"
+      java-version:
+        required: false
+        type: string
+        default: ""
+        description: "Java version to install with actions/setup-java, e.g. 21; empty uses the runner's JDK"
+      java-distribution:
+        required: false
+        type: string
+        default: "temurin"
+        description: "Java distribution for actions/setup-java"
+      java-cache:
+        required: false
+        type: string
+        default: "auto"
+        description: "Dependency cache with java-version: auto (maven for pom.xml, gradle for *.gradle*), maven, gradle, sbt or none"
+      report-path:
+        required: false
+        type: string
+        default: ""
+        description: "Test report written by test-command, relative to working-directory (glob allowed), e.g. test-results/junit.xml; published when set"
+      report-type:
+        required: false
+        type: string
+        default: ""
+        description: "dorny/test-reporter reporter for report-path, e.g. python-xunit, jest-junit, java-junit"
+      report-name:
+        required: false
+        type: string
+        default: "Test report"
+        description: "Name of the published test report (check run)"
+      coverage-report-path:
+        required: false
+        type: string
+        default: ""
+        description: "Coverage report(s) written by test-command, relative to working-directory; one path or glob per line, e.g. coverage.xml, coverage/lcov.info, **/target/site/jacoco/jacoco.xml"
+      coverage-artifact:
+        required: false
+        type: string
+        default: "coverage"
+        description: "Artifact name for the coverage report; must be unique when one run tests several services"
+      runner-label:
+        required: false
+        type: string
+        default: "ubuntu-24.04"
+        description: "Runner name or label where to run"
+    outputs:
+      coverage-artifact:
+        description: "Name of the uploaded coverage artifact (empty when coverage-report-path is not set); pass to build.yaml coverage-artifact"
+        value: ${{ jobs.test.outputs.coverage-artifact }}
+
+jobs:
+  test:
+    runs-on: ${{ inputs.runner-label }}
+    outputs:
+      coverage-artifact: ${{ steps.coverage.outputs.artifact }}
+    steps:
+
+      - uses: actions/checkout@v7
+
+      # Picks the dependency cache for each language whose version is set. Lock/build
+      #   files are looked up in working-directory first, then at the repository root
+      #   (npm/yarn workspaces). Nothing found means no cache, rather than a failing setup.
+      - name: "Detect dependency caches"
+        id: caches
+        if: ${{ inputs.python-version != '' || inputs.node-version != '' || inputs.java-version != '' }}
+        env:
+          WD: ${{ inputs.working-directory }}
+          PYTHON_VERSION: ${{ inputs.python-version }}
+          PYTHON_CACHE: ${{ inputs.python-cache }}
+          NODE_VERSION: ${{ inputs.node-version }}
+          NODE_CACHE: ${{ inputs.node-cache }}
+          JAVA_VERSION: ${{ inputs.java-version }}
+          JAVA_CACHE: ${{ inputs.java-cache }}
+        run: |
+          shopt -s nullglob globstar
+          # Prints the first existing path; always succeeds (the step runs with bash -e).
+          first() { for f in "$@"; do [[ -e "$f" ]] && { echo "$f"; return 0; }; done; return 0; }
+
+          python_cache=""; python_dep=""
+          if [[ -n "$PYTHON_VERSION" && "$PYTHON_CACHE" != none ]]; then
+            files=("$WD"/requirements*.txt)
+            if (( ${#files[@]} )); then python_dep="$WD/requirements*.txt"
+            elif [[ -f "$WD/pyproject.toml" ]]; then python_dep="$WD/pyproject.toml"
+            fi
+            [[ -n "$python_dep" ]] && python_cache=pip
+          fi
+
+          node_cache=""; node_dep=""
+          if [[ -n "$NODE_VERSION" && "$NODE_CACHE" != none ]]; then
+            pnpm_lock=$(first "$WD/pnpm-lock.yaml" pnpm-lock.yaml)
+            yarn_lock=$(first "$WD/yarn.lock" yarn.lock)
+            npm_lock=$(first "$WD/package-lock.json" "$WD/npm-shrinkwrap.json" package-lock.json npm-shrinkwrap.json)
+            case "$NODE_CACHE" in
+              auto)
+                # pnpm caching needs pnpm on PATH before setup-node; skip it otherwise.
+                if [[ -n "$pnpm_lock" ]] && command -v pnpm >/dev/null; then node_cache=pnpm; node_dep=$pnpm_lock
+                elif [[ -n "$yarn_lock" ]]; then node_cache=yarn; node_dep=$yarn_lock
+                elif [[ -n "$npm_lock" ]]; then node_cache=npm; node_dep=$npm_lock
+                fi ;;
+              pnpm) node_dep=$pnpm_lock ;;
+              yarn) node_dep=$yarn_lock ;;
+              npm)  node_dep=$npm_lock ;;
+            esac
+            [[ "$NODE_CACHE" != auto && -n "$node_dep" ]] && node_cache=$NODE_CACHE
+          fi
+
+          java_cache=""; java_dep=""
+          if [[ -n "$JAVA_VERSION" && "$JAVA_CACHE" != none ]]; then
+            maven=("$WD"/**/pom.xml)
+            gradle=("$WD"/**/*.gradle "$WD"/**/*.gradle.kts)
+            sbt=("$WD"/**/build.sbt)
+            case "$JAVA_CACHE" in
+              auto)
+                if (( ${#maven[@]} )); then java_cache=maven
+                elif (( ${#gradle[@]} )); then java_cache=gradle
+                elif (( ${#sbt[@]} )); then java_cache=sbt
+                fi ;;
+              maven) (( ${#maven[@]} )) && java_cache=maven ;;
+              gradle) (( ${#gradle[@]} )) && java_cache=gradle ;;
+              sbt) (( ${#sbt[@]} )) && java_cache=sbt ;;
+            esac
+            case "$java_cache" in
+              maven)  java_dep="$WD/**/pom.xml" ;;
+              gradle) java_dep="$WD/**/*.gradle*"$'\n'"$WD/**/gradle-wrapper.properties" ;;
+              sbt)    java_dep="$WD/**/build.sbt" ;;
+            esac
+          fi
+
+          {
+            echo "python_cache=$python_cache"
+            echo "python_dep=$python_dep"
+            echo "node_cache=$node_cache"
+            echo "node_dep=$node_dep"
+            echo "java_cache=$java_cache"
+            echo "java_dep<<EOF_JAVA_DEP"
+            echo "$java_dep"
+            echo "EOF_JAVA_DEP"
+          } >> "$GITHUB_OUTPUT"
+          echo "Caches: python=${python_cache:-none} node=${node_cache:-none} java=${java_cache:-none}"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
+        name: "Setup Python"
+        if: ${{ inputs.python-version != '' }}
+        with:
+          python-version: ${{ inputs.python-version }}
+          cache: ${{ steps.caches.outputs.python_cache }}
+          cache-dependency-path: ${{ steps.caches.outputs.python_dep }}
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce   # v7.2.0
+        name: "Setup Node.js"
+        if: ${{ inputs.node-version != '' }}
+        with:
+          node-version: ${{ inputs.node-version }}
+          # Caching is decided above; no automatic npm cache on top of it.
+          package-manager-cache: false
+          cache: ${{ steps.caches.outputs.node_cache }}
+          cache-dependency-path: ${{ steps.caches.outputs.node_dep }}
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880   # v6.3.0
+        name: "Setup Java"
+        if: ${{ inputs.java-version != '' }}
+        with:
+          java-version: ${{ inputs.java-version }}
+          distribution: ${{ inputs.java-distribution }}
+          cache: ${{ steps.caches.outputs.java_cache }}
+          cache-dependency-path: ${{ steps.caches.outputs.java_dep }}
+
+      # Commands are passed through env, not pasted into the script, so their
+      #   content is never parsed as part of the workflow's own shell code.
+      - name: "Install test dependencies"
+        if: ${{ inputs.setup-command != '' }}
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          SETUP_COMMAND: ${{ inputs.setup-command }}
+        run: bash -euo pipefail -c "$SETUP_COMMAND"
+
+      - name: "Run unit tests"
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          TEST_COMMAND: ${{ inputs.test-command }}
+        run: bash -euo pipefail -c "$TEST_COMMAND"
+
+      # upload-artifact keeps paths relative to the files' common parent. A marker file
+      #   at the repository root makes that parent the root, so every report keeps its
+      #   full path and build.yaml restores it to the same place (multi-module safe).
+      - name: "Prepare coverage upload"
+        id: coverage
+        if: ${{ always() && inputs.coverage-report-path != '' }}
+        env:
+          WD: ${{ inputs.working-directory }}
+          COVERAGE_PATHS: ${{ inputs.coverage-report-path }}
+          ARTIFACT: ${{ inputs.coverage-artifact }}
+        run: |
+          marker=shared-github-coverage-root.txt
+          echo "Coverage artifact root marker (shared-github test.yaml)" > "$marker"
+          {
+            echo "artifact=$ARTIFACT"
+            echo "paths<<EOF_COVERAGE_PATHS"
+            echo "$marker"
+            while IFS= read -r line; do
+              line="${line#"${line%%[![:space:]]*}"}"; line="${line%"${line##*[![:space:]]}"}"
+              [[ -n "$line" ]] && echo "$WD/$line"
+            done <<< "$COVERAGE_PATHS"
+            echo "EOF_COVERAGE_PATHS"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7.0.2
+        name: "Upload coverage report"
+        if: ${{ always() && inputs.coverage-report-path != '' }}
+        with:
+          name: ${{ inputs.coverage-artifact }}
+          path: ${{ steps.coverage.outputs.paths }}
+          if-no-files-found: warn
+          retention-days: 1
+
+      # Needs checks: write on the calling job when the default GITHUB_TOKEN is read-only.
+      - name: "Show Unit Test report"
+        if: ${{ always() && inputs.report-path != '' }}
+        uses: dorny/test-reporter@a43b3a5f7366b97d083190328d2c652e1a8b6aa2     # v3
+        with:
+          name: ${{ inputs.report-name }}
+          path: ${{ inputs.working-directory }}/${{ inputs.report-path }}
+          reporter: ${{ inputs.report-type }}
