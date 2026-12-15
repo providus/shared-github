@@ -18,6 +18,16 @@ on:
         type: string
         default: "."
         description: "Build context for docker build"
+      project-root:
+        required: false
+        type: string
+        default: ""
+        description: "Directory where the project type and version are detected (package.json, pom.xml, requirements*.txt, .version ...); default: build-context. Set it for a service in a monorepo built from the repository root"
+      version:
+        required: false
+        type: string
+        default: ""
+        description: "Image version; overrides the detected one"
       dockerfile:
         required: false
         type: string
@@ -50,11 +60,6 @@ on:
         type: string
         default: "."
         description: "Root directory for sonar scanner"
-      env-name:
-        required: false
-        type: string
-        default: "dev"
-        description: "Environment name"
       runner-label:
         required: false
         type: string
@@ -64,6 +69,7 @@ on:
         required: false
         type: boolean
         default: false
+        description: "Print extra diagnostics (local images, disk usage)"
       test-report-path:
         required: false
         type: string
@@ -73,7 +79,17 @@ on:
         required: false
         type: string
         default: ""
-        description: "Type of test report files"
+        description: "dorny/test-reporter reporter for test-report-path and test-target reports, e.g. python-xunit, jest-junit, java-junit"
+      test-target:
+        required: false
+        type: string
+        default: ""
+        description: "Dockerfile stage that holds the test results (exit-code, reports/, coverage/); built and checked before the image build"
+      test-report-name:
+        required: false
+        type: string
+        default: "Test report"
+        description: "Name of the published test report (check run) for test-target"
       scan-security:
         required: false
         type: string
@@ -95,165 +111,96 @@ on:
         description: "Sonar token"
 
 jobs:
-  prepare:
+  build:
     runs-on: ${{ inputs.runner-label }}
+    # One build per app and ref at a time; a newer push waits instead of racing this one.
+    concurrency:
+      group: build-${{ github.repository }}-${{ inputs.app-name }}-${{ github.ref }}
+      cancel-in-progress: false
     outputs:
-      repo_name: ${{ steps.prepare.outputs.repo_name }}
-      sonar: ${{ steps.prepare.outputs.sonar }}
-      scan-security: ${{ steps.prepare.outputs.scan-security }}
+      image-tag: ${{ steps.prepare.outputs.tag }}
       type: ${{ steps.prepare.outputs.type }}
+      version: ${{ steps.prepare.outputs.version }}
       framework_version: ${{ steps.prepare.outputs.framework_version }}
-      sha_short: ${{ steps.prepare.outputs.sha_short }}
-      app_version: ${{ steps.prepare.outputs.version }}
+      sonar: ${{ steps.prepare.outputs.sonar }}
       sonar_project: ${{ steps.prepare.outputs.sonar_project }}
     steps:
 
       - uses: actions/checkout@v7
 
-      - name: Prepare
+      # Detects the project type and version in project-root (default: build-context).
+      #   Version: the version input, else the type's own file (package.json, pom.xml,
+      #   composer.json), else project-root/.version, else sonar.projectVersion.
+      #   Inputs come in through env, never pasted into the script.
+      - name: "Detect project"
         id: prepare
-        shell: bash
-        run: |
-          sudo rm -f /var/lib/man-db/auto-update
-          SONAR_TOKEN="${{ secrets.sonar-token }}"
-          SCAN_SECURITY="${{ inputs.scan-security }}"
-          echo "sha_short=$(git rev-parse --short HEAD)"                    >> $GITHUB_OUTPUT 
-          echo "repo_name=$(echo ${{ github.repository }} | cut -f2 -d/ )"  >> $GITHUB_OUTPUT
-          echo "sonar_project=$(grep projectKey ${{ inputs.sonar-root }}/sonar-project.properties|cut -d\= -f2-)" >> $GITHUB_OUTPUT
-          if [[ -n "$SONAR_TOKEN" ]]; then
-            echo "sonar=true"   >> $GITHUB_OUTPUT
-          fi
-          if [[ -n "$SCAN_SECURITY" ]]; then
-            echo "scan-security=true"   >> $GITHUB_OUTPUT
-          fi
-          if shopt -s nullglob; [[ -n $(echo ${{ inputs.build-context }}/*.{sln,csproj}) ]]; then
-            echo "Detected: DotNet"; 
-            echo "type=dotnet"                                                            >> $GITHUB_OUTPUT
-            echo "version=$(cat ${{ inputs.build-context }}/.version)"                    >> $GITHUB_OUTPUT
-            echo "framework_version=$(grep -rhoE --include=*.*proj --include=*.props '<TargetFrameworks?>[^<]+' ${{ inputs.build-context }} | grep -oE 'net(coreapp)?[0-9]+\.[0-9]+' | grep -oE '[0-9]+\.[0-9]+' | sort -V | tail -1)"  >> $GITHUB_OUTPUT
-            echo "sonar_project=$(python3 -c "import xml.etree.ElementTree as ET; print(next(p.text for p in ET.parse('SonarQube.Analysis.xml').findall('.//{*}Property') if p.attrib.get('Name') == 'sonar.projectKey'))")" >> $GITHUB_OUTPUT
-          elif shopt -s nullglob; [[ -n $(echo ${{ inputs.build-context }}/package*.json) ]]; then
-            echo "Detected: NodeJS"; 
-            echo "type=nodejs"                                                                  >> $GITHUB_OUTPUT
-            echo "version=$(jq --raw-output .version ${{ inputs.build-context }}/package.json)" >> $GITHUB_OUTPUT
-            echo "sonar_project=$(grep projectKey ${{ inputs.sonar-root }}/sonar-project.properties|cut -d\= -f2-)" >> $GITHUB_OUTPUT
-          elif shopt -s nullglob; [[ -n $(echo ${{ inputs.build-context }}/pom*.xml) ]]; then
-            echo "Detected: Java"; 
-            echo "type=java"                                                                          >> $GITHUB_OUTPUT
-            echo "version=$(python3 -c "import xml.etree.ElementTree as ET; ns={'m':'http://maven.apache.org/POM/4.0.0'}; print(ET.parse('${{ inputs.build-context }}/pom.xml').getroot().find('m:version', ns).text)")"          >> $GITHUB_OUTPUT
-            echo "framework_version=$(python3 -c "import xml.etree.ElementTree as ET; ns={'m':'http://maven.apache.org/POM/4.0.0'}; print(ET.parse('${{ inputs.build-context }}/pom.xml').getroot().find('m:properties/m:java.version', ns).text)")"   >> $GITHUB_OUTPUT
-            echo "sonar_project=$(grep projectKey ${{ inputs.sonar-root }}/sonar-project.properties|cut -d\= -f2-)" >> $GITHUB_OUTPUT
-          elif shopt -s nullglob; [[ -n $(echo ${{ inputs.build-context }}/requirements*.txt) ]]; then
-            echo "Detected: Python";
-            echo "type=python"                                          >> $GITHUB_OUTPUT
-            echo "version=$(cat ${{ inputs.build-context }}/.version)"  >> $GITHUB_OUTPUT
-            echo "sonar_project=$(grep projectKey ${{ inputs.sonar-root }}/sonar-project.properties|cut -d\= -f2-)" >> $GITHUB_OUTPUT
-          elif shopt -s nullglob; [[ -n $(echo ${{ inputs.build-context }}/composer*.json) ]]; then
-            echo "Detected: PHP"; 
-            echo "type=php"                                                                      >> $GITHUB_OUTPUT
-            echo "version=$(jq --raw-output .version ${{ inputs.build-context }}/composer.json)" >> $GITHUB_OUTPUT
-            echo "sonar_project=$(grep projectKey ${{ inputs.sonar-root }}/sonar-project.properties|cut -d\= -f2-)" >> $GITHUB_OUTPUT
-          else
-            echo "Detected: Unknown"; 
-            echo "type=unknown" >> $GITHUB_OUTPUT
-            echo "version=$(cat ${{ inputs.build-context }}/.version)" >> $GITHUB_OUTPUT
-            echo "sonar_project=$(grep projectKey ${{ inputs.sonar-root }}/sonar-project.properties|cut -d\= -f2-)" >> $GITHUB_OUTPUT
-          fi
-
-  scan-code:
-    runs-on: ${{ inputs.runner-label }}
-    needs: [prepare]
-    if: ${{ needs.prepare.outputs.sonar }}
-    steps:
-
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-## this to be removed since all Github runners have DotNet pre-installed
-#      - uses: actions/setup-dotnet@c2fa09f4bde5ebb9d1777cf28262a3eb3db3ced7   # v5
-#        if: ${{ needs.prepare.outputs.type == 'dotnet' }}
-#        with:
-#          dotnet-version: ${{ needs.prepare.outputs.framework_version }}
-
-      - uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654   # v5
-        if: ${{ needs.prepare.outputs.sonar }}
-        with:
-          distribution: temurin
-          java-version: '21'
-
-      - name: "Run SonarQube scan (dotnet)"
-        if: ${{ needs.prepare.outputs.type == 'dotnet' }}
-        shell: bash
-        run: |
-          cd ${{ inputs.sonar-root }}
-          dotnet tool install --global dotnet-sonarscanner --version 11.3.0
-          dotnet sonarscanner begin \
-            -k:${{ needs.prepare.outputs.sonar_project }} \
-            -d:sonar.scanner.skipJreProvisioning=true \
-            -d:sonar.host.url=${{ inputs.sonar-host }} \
-            -d:sonar.login=${{ secrets.sonar-token }} \
-            -v:${{ needs.prepare.outputs.app_version }}
-          dotnet build
-          dotnet sonarscanner end -d:sonar.login=${{ secrets.sonar-token }}
-          echo "SONAR=completed" >> $GITHUB_ENV
-
-      - name: "Run SonarQube scan (java)"
-        if: ${{ needs.prepare.outputs.type == 'java' }}
-        shell: bash
-        run: |
-          cd ${{ inputs.sonar-root }}
-          export SONAR_TOKEN=${{ secrets.sonar-token }}
-          export SONAR_HOST_URL=${{ inputs.sonar-host }}
-          mvn verify org.sonarsource.scanner.maven:sonar-maven-plugin:5.2.0.4988:sonar \
-            --no-transfer-progress --batch-mode --quiet
-          echo "SONAR=completed" >> $GITHUB_ENV
-
-      - name: "Run SonarQube scan (generic)"
-        if: ${{ !env.SONAR }}
-        uses: sonarsource/sonarqube-scan-action@59db25f34e16620e48ab4bb9e4a5dce155cb5432   # v8
-        with:
-          projectBaseDir: ${{ inputs.sonar-root }}
-          scannerVersion: ${{ inputs.sonar-scanner-version }}
         env:
+          PROJECT_ROOT: ${{ inputs.project-root || inputs.build-context }}
+          SONAR_ROOT: ${{ inputs.sonar-root }}
+          VERSION_INPUT: ${{ inputs.version }}
           SONAR_TOKEN: ${{ secrets.sonar-token }}
-          SONAR_HOST_URL: ${{ inputs.sonar-host }}
-
-      - name: "Get Sonar Scan report"
-        uses: phwt/sonarqube-quality-gate-action@e8842ff65b97bfa4fd4effe3ab0909f568d16e91  # v1
-        id: quality-gate-check
-        with:
-          sonar-project-key: ${{ needs.prepare.outputs.sonar_project }}
-          sonar-host-url: ${{ inputs.sonar-host }}
-          sonar-token: ${{ secrets.sonar-token }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: "Show Sonar Scan report"
+          CR_HOST: ${{ inputs.cr-host }}
+          IMAGE_NAME: ${{ inputs.image-name }}
+          TAG_SUFFIX: ${{ inputs.tag-suffix }}
         run: |
-          echo "${{ steps.quality-gate-check.outputs.project-status }}"
-          echo "${{ steps.quality-gate-check.outputs.quality-gate-result }}"
+          shopt -s nullglob
+          root=${PROJECT_ROOT:-.}
+          any() { (( $# > 0 )); }   # true when a glob matched (nullglob drops non-matches)
+          sonar_prop() {
+            local f="$SONAR_ROOT/sonar-project.properties"
+            [[ -f "$f" ]] || return 0
+            sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$f" | tail -1 | tr -d '\r'
+          }
+          pom() {   # pom <xpath under project>: text of that element, or nothing
+            python3 -c 'import sys, xml.etree.ElementTree as ET
+          e = ET.parse(sys.argv[1]).getroot().find(sys.argv[2], {"m": "http://maven.apache.org/POM/4.0.0"})
+          print((e.text or "").strip() if e is not None else "")' "$root/pom.xml" "$1"
+          }
 
-      - name: "Show Unit Test report"
-        if: ${{ inputs.test-report-path != '' }}
-        uses: dorny/test-reporter@a43b3a5f7366b97d083190328d2c652e1a8b6aa2     # v3
-        with:
-          name: Test report
-          path: ${{ inputs.test-report-path }}
-          reporter: ${{ inputs.test-report-type }}
+          type=unknown version="" framework="" sonar_project=""
+          if any "$root"/*.sln "$root"/*.csproj; then
+            type=dotnet
+            framework=$(grep -rhoE --include='*.*proj' --include='*.props' '<TargetFrameworks?>[^<]+' "$root" \
+              | grep -oE 'net(coreapp)?[0-9]+\.[0-9]+' | grep -oE '[0-9]+\.[0-9]+' | sort -V | tail -1 || true)
+            if [[ -f SonarQube.Analysis.xml ]]; then
+              sonar_project=$(python3 -c 'import xml.etree.ElementTree as ET
+          print(next((p.text for p in ET.parse("SonarQube.Analysis.xml").findall(".//{*}Property") if p.get("Name") == "sonar.projectKey"), ""))')
+            fi
+          elif any "$root"/package*.json; then
+            type=nodejs
+            version=$(jq -r '.version // empty' "$root/package.json" 2>/dev/null || true)
+          elif any "$root"/pom*.xml; then
+            type=java
+            version=$(pom m:version || true)
+            framework=$(pom m:properties/m:java.version || true)
+          elif any "$root"/requirements*.txt || [[ -f "$root/pyproject.toml" ]]; then
+            type=python
+          elif any "$root"/composer*.json; then
+            type=php
+            version=$(jq -r '.version // empty' "$root/composer.json" 2>/dev/null || true)
+          fi
 
-  build:
-    runs-on: ${{ inputs.runner-label }}
-    needs: [prepare]
-    outputs:
-      image-tag: ${{ needs.prepare.outputs.app_version }}-${{ needs.prepare.outputs.sha_short }}
-    steps:
+          if [[ -z "$version" && -f "$root/.version" ]]; then version=$(tr -d '[:space:]' < "$root/.version"); fi
+          if [[ -z "$version" ]]; then version=$(sonar_prop sonar.projectVersion); fi
+          if [[ -n "$VERSION_INPUT" ]]; then version=$VERSION_INPUT; fi
+          if [[ -z "$version" ]]; then
+            echo "::error::No version for $root: set the version input, or add .version or sonar.projectVersion"
+            exit 1
+          fi
+          if [[ -z "$sonar_project" ]]; then sonar_project=$(sonar_prop sonar.projectKey); fi
 
-      - uses: actions/checkout@v7
-
-      - uses: docker/setup-qemu-action@ce360397dd3f832beb865e1373c09c0e9f86d70a  # v4
-        name: "Setup QEMU"
-        with:
-          platforms: linux/amd64
+          tag="${version}-${GITHUB_SHA::7}"
+          {
+            echo "type=$type"
+            echo "version=$version"
+            echo "framework_version=$framework"
+            echo "sonar_project=$sonar_project"
+            echo "sonar=$([[ -n "$SONAR_TOKEN" ]] && echo true)"
+            echo "tag=$tag"
+            echo "image=${CR_HOST}/${IMAGE_NAME}:${tag}${TAG_SUFFIX}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Detected: type=$type version=$version framework=${framework:-n/a} sonar=${sonar_project:-n/a} in $root"
+          echo "Image: ${CR_HOST}/${IMAGE_NAME}:${tag}${TAG_SUFFIX}"
 
       - uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd   # v4
         name: "Setup Buildx"
@@ -262,13 +209,13 @@ jobs:
 
       - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
         name: "Setup security scanner"
-        if: ${{ needs.prepare.outputs.scan-security }}
+        if: ${{ inputs.scan-security != '' }}
         with:
           version: v0.76.1
           cache: true
 
       - name: "Runner customization"
-        if: ${{ needs.prepare.outputs.scan-security }}
+        if: ${{ inputs.scan-security != '' }}
         run: |
           # Trivy needs a ~/.m2/settings.xml file to be present for scanning Java projects. 
           # This step creates a minimal settings.xml file with a mirror configuration 
@@ -302,6 +249,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Build args:"; printf '%s' "$BUILD_ARGS" | tr ';' '\n' | sed 's/^/  /'
 
+      # Logged in first so base image pulls are authenticated (Docker Hub rate limits).
       - uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121  # v4
         name: "Login to ${{ inputs.cr-host }}"
         with:
@@ -309,6 +257,68 @@ jobs:
           username: ${{ inputs.cr-login }}
           password: ${{ secrets.cr-pass }}
 
+      # Builds only the test-target stage and exports its files. Same builder as the image
+      #   build below, which then reuses every shared layer instead of rebuilding it.
+      - uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7
+        name: "Run tests (${{ inputs.test-target }})"
+        if: ${{ inputs.test-target != '' }}
+        env:
+          DOCKER_BUILD_SUMMARY: false
+          DOCKER_BUILD_RECORD_UPLOAD: false
+        with:
+          context: ${{ inputs.build-context }}
+          file: ${{ inputs.dockerfile }}
+          target: ${{ inputs.test-target }}
+          push: false
+          build-args: |
+            FRAMEWORK_VERSION=${{ steps.prepare.outputs.framework_version }}
+            ${{ steps.build-args.outputs.value }}
+          cache-from: type=gha
+          outputs: type=local,dest=test-output
+          platforms: linux/amd64
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7.0.2
+        name: "Upload test coverage"
+        if: ${{ !cancelled() && inputs.test-target != '' && steps.prepare.outputs.sonar == 'true' }}
+        with:
+          name: test-coverage-${{ inputs.app-name }}
+          path: test-output/coverage/
+          if-no-files-found: ignore
+          retention-days: 1
+
+      # Needs checks: write on the calling job when the default GITHUB_TOKEN is read-only.
+      #   fail-on-error is off: the exit-code check below is the one place tests fail the job.
+      - name: "Show Unit Test report"
+        if: ${{ !cancelled() && inputs.test-target != '' && inputs.test-report-type != '' }}
+        uses: dorny/test-reporter@a43b3a5f7366b97d083190328d2c652e1a8b6aa2     # v3
+        with:
+          name: ${{ inputs.test-report-name }}
+          path: test-output/reports/**/*.xml
+          reporter: ${{ inputs.test-report-type }}
+          fail-on-error: false
+          fail-on-empty: false
+          # A check run on the commit/PR; dorny v3 otherwise writes only to the job summary.
+          use-actions-summary: false
+
+      - name: "Check test result"
+        if: ${{ inputs.test-target != '' }}
+        env:
+          TEST_TARGET: ${{ inputs.test-target }}
+        run: |
+          if [[ ! -f test-output/exit-code ]]; then
+            echo "::error::Stage '$TEST_TARGET' has no exit-code file; it must export the test command's exit status as /exit-code"
+            exit 1
+          fi
+          code=$(tr -d '[:space:]' < test-output/exit-code)
+          if [[ "$code" != 0 ]]; then
+            echo "::error::Unit tests failed (exit code $code); the image is not built or pushed"
+            exit 1
+          fi
+          echo "Unit tests passed"
+
+      # Without scan-security the image goes straight to the registry (type=registry), so it
+      #   is never also loaded into the local Docker daemon: half the disk space. With
+      #   scan-security it is loaded (type=docker), scanned, and pushed afterwards.
       - uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7
         name: "Build image"
         env:
@@ -317,24 +327,24 @@ jobs:
         with:
           context: ${{ inputs.build-context }}
           file: ${{ inputs.dockerfile }}
-          push: false
           build-args: |
-            FRAMEWORK_VERSION=${{ needs.prepare.outputs.framework_version }}
+            FRAMEWORK_VERSION=${{ steps.prepare.outputs.framework_version }}
             ${{ steps.build-args.outputs.value }}
-          tags: ${{ inputs.cr-host}}/${{ inputs.image-name }}:${{ needs.prepare.outputs.app_version}}-${{ needs.prepare.outputs.sha_short }}${{ inputs.tag-suffix }}
+          tags: ${{ steps.prepare.outputs.image }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-          outputs: type=docker
+          outputs: ${{ inputs.scan-security != '' && 'type=docker' || 'type=registry' }}
           platforms: linux/amd64
 
-      - name: "List images"
+      - name: "Debug: images and disk"
+        if: ${{ inputs.debug }}
         run: |
           docker images
           df -h
 
       - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
         name: "Run vulnerability scanner: fs"
-        if: ${{ needs.prepare.outputs.scan-security }}
+        if: ${{ inputs.scan-security != '' }}
         env:
           TRIVY_DISABLE_VEX_NOTICE: true
         with:
@@ -348,13 +358,13 @@ jobs:
 
       - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
         name: "Run vulnerability scanner: image"
-        if: ${{ needs.prepare.outputs.scan-security }}
+        if: ${{ inputs.scan-security != '' }}
         env:
           TRIVY_DISABLE_VEX_NOTICE: true
           TRIVY_SKIP_DB_UPDATE: true
           TRIVY_SKIP_JAVA_DB_UPDATE: true
         with:
-          image-ref: ${{ inputs.cr-host}}/${{ inputs.image-name }}:${{ needs.prepare.outputs.app_version}}-${{ needs.prepare.outputs.sha_short }}${{ inputs.tag-suffix }}
+          image-ref: ${{ steps.prepare.outputs.image }}
           hide-progress: true
           ignore-unfixed: true
           severity: ${{ inputs.scan-security }}
@@ -364,7 +374,7 @@ jobs:
           skip-setup-trivy: true
 
       - name: "Publish Trivy Output to Summary"
-        if: ${{ needs.prepare.outputs.scan-security }}
+        if: ${{ inputs.scan-security != '' }}
         run: |
           if [[ -s trivy-image.txt ]]; then
             {
@@ -375,9 +385,104 @@ jobs:
               cat trivy-*.txt
               echo '```'
               echo "</details>"
-            } >> $GITHUB_STEP_SUMMARY
+            } >> "$GITHUB_STEP_SUMMARY"
           fi
 
+      # Only the scanned image was loaded instead of pushed.
       - name: "Push image"
+        if: ${{ inputs.scan-security != '' }}
+        env:
+          IMAGE: ${{ steps.prepare.outputs.image }}
+        run: docker push "$IMAGE"
+
+  # Waits for build, which detects the project and runs the test-target tests.
+  #   Runs even when build fails (tests failed), so Sonar still gets the results.
+  #   A job's if cannot read secrets; build's sonar output says whether sonar-token was set.
+  scan-code:
+    runs-on: ${{ inputs.runner-label }}
+    needs: [build]
+    if: ${{ !cancelled() && needs.build.outputs.sonar == 'true' }}
+    env:
+      SONAR_TOKEN: ${{ secrets.sonar-token }}
+      SONAR_HOST_URL: ${{ inputs.sonar-host }}
+      SONAR_ROOT: ${{ inputs.sonar-root }}
+    steps:
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # test-target: coverage/ from the Dockerfile's test results, restored into sonar-root.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333   # v8.0.2
+        name: "Download test-target coverage"
+        if: ${{ inputs.test-target != '' }}
+        continue-on-error: true
+        with:
+          name: test-coverage-${{ inputs.app-name }}
+          path: ${{ inputs.sonar-root }}
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880   # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      # The token reaches the scanners through SONAR_TOKEN; dotnet-sonarscanner's begin
+      #   step needs it as an argument, taken from the env rather than the workflow text.
+      - name: "Run SonarQube scan (dotnet)"
+        if: ${{ needs.build.outputs.type == 'dotnet' }}
+        env:
+          SONAR_PROJECT: ${{ needs.build.outputs.sonar_project }}
+          APP_VERSION: ${{ needs.build.outputs.version }}
         run: |
-          docker push ${{ inputs.cr-host}}/${{ inputs.image-name }}:${{ needs.prepare.outputs.app_version}}-${{ needs.prepare.outputs.sha_short }}${{ inputs.tag-suffix }}
+          cd "$SONAR_ROOT"
+          dotnet tool install --global dotnet-sonarscanner --version 11.3.0
+          dotnet sonarscanner begin \
+            "-k:$SONAR_PROJECT" \
+            -d:sonar.scanner.skipJreProvisioning=true \
+            "-d:sonar.host.url=$SONAR_HOST_URL" \
+            "-d:sonar.token=$SONAR_TOKEN" \
+            "-v:$APP_VERSION"
+          dotnet build
+          dotnet sonarscanner end "-d:sonar.token=$SONAR_TOKEN"
+          echo "SONAR=completed" >> "$GITHUB_ENV"
+
+      - name: "Run SonarQube scan (java)"
+        if: ${{ needs.build.outputs.type == 'java' }}
+        run: |
+          cd "$SONAR_ROOT"
+          mvn verify org.sonarsource.scanner.maven:sonar-maven-plugin:5.2.0.4988:sonar \
+            --no-transfer-progress --batch-mode --quiet
+          echo "SONAR=completed" >> "$GITHUB_ENV"
+
+      - name: "Run SonarQube scan (generic)"
+        if: ${{ !env.SONAR }}
+        uses: sonarsource/sonarqube-scan-action@59db25f34e16620e48ab4bb9e4a5dce155cb5432   # v8
+        with:
+          projectBaseDir: ${{ inputs.sonar-root }}
+          scannerVersion: ${{ inputs.sonar-scanner-version }}
+
+      - name: "Get Sonar Scan report"
+        uses: phwt/sonarqube-quality-gate-action@e8842ff65b97bfa4fd4effe3ab0909f568d16e91  # v1
+        id: quality-gate-check
+        with:
+          sonar-project-key: ${{ needs.build.outputs.sonar_project }}
+          sonar-host-url: ${{ inputs.sonar-host }}
+          sonar-token: ${{ secrets.sonar-token }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: "Show Sonar Scan report"
+        env:
+          PROJECT_STATUS: ${{ steps.quality-gate-check.outputs.project-status }}
+          GATE_RESULT: ${{ steps.quality-gate-check.outputs.quality-gate-result }}
+        run: |
+          echo "$PROJECT_STATUS"
+          echo "$GATE_RESULT"
+
+      - name: "Show Unit Test report"
+        if: ${{ inputs.test-report-path != '' }}
+        uses: dorny/test-reporter@a43b3a5f7366b97d083190328d2c652e1a8b6aa2     # v3
+        with:
+          name: Test report
+          path: ${{ inputs.test-report-path }}
+          reporter: ${{ inputs.test-report-type }}
+          use-actions-summary: false
