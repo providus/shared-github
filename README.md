@@ -1,18 +1,14 @@
 # Build & Deploy Reusable Workflow (shared.yaml)
 
 > [!WARNING]
-> **`shared.yaml` is deprecated and will be removed in a few months.** It receives no new features; for example, unit tests (`test.yaml`) are not available through it.
+> **`shared.yaml` is deprecated and will be removed in a few months.** It receives no new features; for example, unit tests in the Dockerfile (`build.yaml`'s `test-target`) are not available through it.
 > Call the workflows directly instead and chain them with `needs:`:
 >
 > ```yaml
 > jobs:
->   test:     # optional, see Test Workflow (test.yaml)
->     uses: providus/shared-github/.github/workflows/test.yaml@<tag>
->     with: { ... }
 >   build:
->     needs: test
 >     uses: providus/shared-github/.github/workflows/build.yaml@<tag>
->     with: { ... }      # same build inputs as shared.yaml
+>     with: { ... }      # same build inputs as shared.yaml, plus e.g. test-target
 >     secrets:
 >       cr-pass: ${{ secrets.CR_PASS }}
 >       sonar-token: ${{ secrets.SONAR_TOKEN }}
@@ -96,29 +92,28 @@ jobs:
 
 # Build Workflow (`build.yaml`)
 
-This reusable GitHub Actions workflow builds, scans, and pushes Docker images for containerized applications. Project type is detected from files in `build-context`:
+This reusable GitHub Actions workflow builds, scans, and pushes Docker images for containerized applications. Project type is detected from files in `project-root` (default: `build-context`). For a service in a monorepo built from the repository root, set `project-root` to the service's folder, or the root's files decide (e.g. a root `package.json` makes every service "Node.js" with the root's version).
 
 | Type    | Detected via                 | Version source                    | Framework version (`FRAMEWORK_VERSION` build arg) |
 |---------|------------------------------|-----------------------------------|---------------------------------------------------|
 | .NET    | `*.sln` or `*.csproj`        | `.version` file                   | Highest `<TargetFramework(s)>` in `*.*proj` / `*.props` |
 | Node.js | `package*.json`              | `version` in `package.json`       |                                                   |
 | Java    | `pom*.xml`                   | `<version>` in `pom.xml`          | `<java.version>` property in `pom.xml`            |
-| Python  | `requirements*.txt`          | `.version` file                   |                                                   |
+| Python  | `requirements*.txt` or `pyproject.toml` | `.version` file        |                                                   |
 | PHP     | `composer*.json`             | `version` in `composer.json`      |                                                   |
 | Unknown | anything else (e.g. Go)      | `.version` file                   |                                                   |
 
-The SonarQube project key is read from `projectKey` in `<sonar-root>/sonar-project.properties`, or for .NET from `sonar.projectKey` in `SonarQube.Analysis.xml`.
+When the type's own file has no version, `<project-root>/.version` is used, then `sonar.projectVersion` from `<sonar-root>/sonar-project.properties`; the `version` input overrides all of them. No version at all fails the build. The SonarQube project key is read from `sonar.projectKey` in `<sonar-root>/sonar-project.properties`, or for .NET from `SonarQube.Analysis.xml`.
 
 ## Main Steps
 
-1. **prepare**: Detects project type, version and Sonar project key; sets outputs for later jobs.
-2. **scan-code**: Runs only when `sonar-token` is provided, after **build** (also when build failed), so it can use coverage from `test-target`. Restores coverage from `test-target` or from `coverage-artifact` (see `test.yaml`), sets up Java 21 and runs the SonarQube scan from `sonar-root`:
+1. **build**: Detects the project type, version and Sonar project key (outputs for **scan-code**). If `test-target` is set, runs the tests in the Dockerfile (see [Tests in the Dockerfile](#tests-in-the-dockerfile-test-target)); failing tests stop the job before the image is built. Builds the image with buildx (passing `FRAMEWORK_VERSION` and any `build-args`) and pushes it straight to the registry. With `scan-security`, the image is loaded into Docker instead, scanned with Trivy (filesystem: vulnerabilities + secrets; image: vulnerabilities) at the given severities, the output goes to the job summary, and then it is pushed. One build per app and ref runs at a time.
+2. **scan-code**: Runs only when `sonar-token` is provided, after **build** (also when build failed), so it can use coverage from `test-target`. Restores the coverage from `test-target`, sets up Java 21 and runs the SonarQube scan from `sonar-root`:
    - .NET: `dotnet-sonarscanner`
    - Java: `sonar-maven-plugin` via `mvn verify`
    - Others: `sonarqube-scan-action` using `sonar-scanner-version`
 
    Then fetches and prints the quality gate result and, if `test-report-path` is set, publishes the unit test report.
-3. **build**: If `test-target` is set, first runs the tests in the Dockerfile (see [Tests in the Dockerfile](#tests-in-the-dockerfile-test-target)); failing tests stop the job before the image is built. Then builds the Docker image with buildx (passing `FRAMEWORK_VERSION` and any `build-args`). If `scan-security` is set, runs Trivy filesystem (vulnerabilities + secrets) and image scans at the given severities and publishes the output to the job summary. Finally pushes the image to the registry.
 
 ## Inputs
 
@@ -127,11 +122,13 @@ The SonarQube project key is read from `projectKey` in `<sonar-root>/sonar-proje
 | app-name              | Yes      |                                               | Application name                                 |
 | build-args            | No       |                                               | Additional Docker build args separated by semicolon (or newline), e.g. `ARG1=value1;ARG2=value2` |
 | build-context         | No       | .                                             | Build context for docker build                   |
+| project-root          | No       | (`build-context`)                             | Where the project type and version are detected; set it for a monorepo service, e.g. `services/api` |
+| version               | No       | (detected)                                    | Image version; overrides the detected one        |
 | cr-host               | No       | docker.io                                     | Container registry hostname                      |
 | cr-login              | No       | providus                                      | Username for container registry                  |
-| debug                 | No       | false                                         | Enable debug mode                                |
+| debug                 | No       | false                                         | Print extra diagnostics (local images, disk usage) |
 | dockerfile            | No       | Dockerfile                                    | Path to Dockerfile                               |
-| env-name              | No       | dev                                           | Environment name                                 |
+| env-name              | No       | dev                                           | Not used by the build; accepted so callers can pass the same value to build and deploy |
 | image-name            | Yes      |                                               | Name of the image, e.g. `quay.io/providus/tenant-service` or `providus/tenant-service` |
 | runner-label          | No       | ubuntu-24.04                                  | Runner label                                     |
 | scan-security         | No       |                                               | Enable image/code vulnerability scanning by selecting severity levels, e.g. `HIGH,CRITICAL` or `MEDIUM,HIGH,CRITICAL` |
@@ -143,7 +140,6 @@ The SonarQube project key is read from `projectKey` in `<sonar-root>/sonar-proje
 | test-report-type      | No       | (empty)                                       | Type of test report files (`dorny/test-reporter` reporter), e.g. `java-junit`; for `test-report-path` and `test-target` |
 | test-target           | No       | (empty)                                       | Dockerfile stage with the test results; runs the tests before the image build, see below |
 | test-report-name      | No       | Test report                                   | Name of the published report (check run) for `test-target` |
-| coverage-artifact     | No       | (empty)                                       | Coverage artifact to restore (to the paths the tests wrote it to) before the SonarQube scan; use `test.yaml`'s `coverage-artifact` output |
 
 ## Outputs
 
@@ -233,147 +229,18 @@ jobs:
 
 With `sonar.python.coverage.reportPaths=coverage.xml` in `services/api/sonar-project.properties`. Run the same locally with `docker buildx build --target test-results --output type=local,dest=test-output -f services/api/Dockerfile .`
 
-# Test Workflow (`test.yaml`)
-
-For containerized services, prefer [tests in the Dockerfile](#tests-in-the-dockerfile-test-target). This reusable workflow runs unit tests on the runner, without building an image (libraries, repositories without a Dockerfile), so it can run on pull requests and gate `build.yaml` on pushes (`needs: test`). It works for any stack through `setup-command` / `test-command`; Python, Node.js and Java toolchains are installed on request.
-
-## Main Steps
-
-1. Checks out the repository.
-2. For each of `python-version`, `node-version` and `java-version` that is set, installs that toolchain (`actions/setup-python`, `actions/setup-node`, `actions/setup-java`) with a dependency cache. A language whose version is empty gets no setup action; the runner's preinstalled toolchain is used as is.
-3. In `working-directory`, runs `setup-command`, then `test-command`. A failing command fails the job.
-4. If `coverage-report-path` is set, uploads the coverage report(s) as artifact `coverage-artifact` (kept 1 day), keeping their paths from the repository root, and returns the artifact name for `build.yaml`.
-5. If `report-path` is set, publishes the test report with `dorny/test-reporter`, also when tests fail.
-
-### Dependency caches
-
-With a version set, the `*-cache` input picks the cache; `auto` detects it from files in `working-directory` (lockfiles also at the repository root). When nothing matches, the toolchain is installed without a cache instead of failing.
-
-| Language | `auto` detects                                                     | Explicit values             |
-|----------|--------------------------------------------------------------------|-----------------------------|
-| Python   | `pip` when `requirements*.txt` or `pyproject.toml` exists          | `pip`, `none`               |
-| Node.js  | `pnpm-lock.yaml` (only if `pnpm` is installed), `yarn.lock`, `package-lock.json` | `npm`, `yarn`, `pnpm`, `none` |
-| Java     | `maven` for `pom.xml`, `gradle` for `*.gradle(.kts)`, `sbt` for `build.sbt` | `maven`, `gradle`, `sbt`, `none` |
-
-## Inputs
-
-| Name                  | Required | Default Value                                 | Description                                      |
-|-----------------------|----------|-----------------------------------------------|--------------------------------------------------|
-| test-command          | Yes      |                                               | Command that runs the tests, e.g. `pytest tests/unit --junitxml=test-results/junit.xml`, `npm test`, `mvn -B test` |
-| setup-command         | No       | (empty)                                       | Command that installs test dependencies, e.g. `pip install -r requirements.txt`, `npm ci` |
-| working-directory     | No       | .                                             | Directory where the commands run, relative to the repository root |
-| python-version        | No       | (empty)                                       | Python version to install, e.g. `3.11`; empty: no setup action |
-| python-cache          | No       | auto                                          | Python dependency cache, see above               |
-| node-version          | No       | (empty)                                       | Node.js version to install, e.g. `22`; empty: no setup action |
-| node-cache            | No       | auto                                          | Node.js dependency cache, see above              |
-| java-version          | No       | (empty)                                       | Java version to install, e.g. `21`; empty: no setup action |
-| java-distribution     | No       | temurin                                       | Java distribution for `actions/setup-java`       |
-| java-cache            | No       | auto                                          | Java dependency cache, see above                 |
-| report-path           | No       | (empty)                                       | Test report relative to `working-directory` (glob allowed); published when set |
-| report-type           | No       | (empty)                                       | `dorny/test-reporter` reporter, e.g. `python-xunit`, `jest-junit`, `java-junit` |
-| report-name           | No       | Test report                                   | Name of the published report (check run)         |
-| coverage-report-path  | No       | (empty)                                       | Coverage report(s) relative to `working-directory`, one path or glob per line, e.g. `coverage.xml`, `coverage/lcov.info`, `**/target/site/jacoco/jacoco.xml` |
-| coverage-artifact     | No       | coverage                                      | Artifact name for the coverage report; make it unique when one run tests several services |
-| runner-label          | No       | ubuntu-24.04                                  | Runner label                                     |
-
-## Outputs
-
-| Name              | Description                                                                 |
-|-------------------|-----------------------------------------------------------------------------|
-| coverage-artifact | Name of the uploaded coverage artifact (empty without `coverage-report-path`); pass to `build.yaml` |
-
-## Permissions
-
-Publishing the test report creates a check run and needs `checks: write`. If the organization's default `GITHUB_TOKEN` is read-only, grant it on the calling job (see below). A called workflow cannot raise its own permissions.
-
-## Usage
-
-Python tests gating the build, with coverage in SonarQube (monorepo service in `services/api`):
-
-```yaml
-jobs:
-  test:
-    uses: shared-github/.github/workflows/test.yaml@main
-    permissions:
-      contents: read
-      checks: write
-    with:
-      python-version: "3.11"
-      working-directory: services/api
-      setup-command: pip install -r requirements.txt
-      test-command: pytest tests/unit -q --junitxml=test-results/junit.xml --cov=. --cov-report=xml:coverage.xml
-      report-path: test-results/junit.xml
-      report-type: python-xunit
-      coverage-report-path: coverage.xml
-      coverage-artifact: coverage-tenant-api
-  build:
-    needs: test
-    uses: shared-github/.github/workflows/build.yaml@main
-    with:
-      image-name: providus/tenant-api
-      app-name: tenant-api
-      dockerfile: services/api/Dockerfile
-      sonar-root: services/api
-      coverage-artifact: ${{ needs.test.outputs.coverage-artifact }}
-    secrets:
-      cr-pass: ${{ secrets.CR_PASS }}
-      sonar-token: ${{ secrets.SONAR_TOKEN }}
-```
-
-Add `sonar.python.coverage.reportPaths=coverage.xml` to `services/api/sonar-project.properties` (paths there are relative to `sonar-root`).
-
-Node.js (Jest) on pull requests; needs the `jest-junit` package for the JUnit report:
-
-```yaml
-on: pull_request
-
-jobs:
-  test:
-    uses: shared-github/.github/workflows/test.yaml@main
-    permissions:
-      contents: read
-      checks: write
-    with:
-      node-version: "22"
-      working-directory: services/gateway
-      setup-command: npm ci
-      test-command: npx jest --ci --coverage --reporters=default --reporters=jest-junit
-      report-path: junit.xml
-      report-type: jest-junit
-      coverage-report-path: coverage/lcov.info
-```
-
-For SonarQube: `sonar.javascript.lcov.reportPaths=coverage/lcov.info`.
-
-Java (Maven, multi-module with JaCoCo):
-
-```yaml
-jobs:
-  test:
-    uses: shared-github/.github/workflows/test.yaml@main
-    permissions:
-      contents: read
-      checks: write
-    with:
-      java-version: "21"
-      test-command: mvn -B verify -DskipITs
-      report-path: "**/target/surefire-reports/TEST-*.xml"
-      report-type: java-junit
-      coverage-report-path: "**/target/site/jacoco/jacoco.xml"
-```
-
-For Java, `build.yaml` runs `mvn verify` with the SonarQube plugin itself, which runs the tests again and collects JaCoCo coverage on its own. `test.yaml` is then mainly an early gate and a pull request check; the coverage hand-off is not needed.
-
 # Deploy Workflow (`deploy.yaml`)
 
 This reusable GitHub Actions workflow deploys applications using ArgoCD. It updates the image tag in ArgoCD applications and supports both single-source and multi-source application configurations.
 
 ## Main Steps
 
-1. **Deploy**: Downloads the ArgoCD CLI binary and updates the application image tag in ArgoCD.
-   - Finds all ArgoCD apps matching `<tenant>--<app-name>--<env-name>*`.
+1. **Deploy**: Downloads the ArgoCD CLI binary, checks it against the release's `cli_checksums.txt`, and updates the application image tag in ArgoCD.
+   - Finds the ArgoCD apps named `<tenant>--<app-name>--<env-name>` or `<tenant>--<app-name>--<env-name>--<suffix>`. **Fails if there is none**, instead of passing without deploying.
    - Detects if the application has multiple sources and applies the appropriate configuration (`--source-position 1` for multi-source apps).
    - Updates the `image.tag` parameter.
+   - Waits up to `wait-timeout` seconds for each app to be synced and healthy (`argocd app wait --sync --health`); a timeout fails the job.
+   - One deploy per tenant, app and environment runs at a time.
    - Runs in the GitHub environment `env-name`, using the app's first external URL (if any) as the environment URL.
 
 ## Inputs
@@ -383,10 +250,11 @@ This reusable GitHub Actions workflow deploys applications using ArgoCD. It upda
 | app-name          | Yes      |               | Application name               |
 | argocd-host       | Yes      |               | ArgoCD hostname                |
 | argocd-version    | No       | 2.14.11       | ArgoCD binary version          |
-| debug             | No       | false         | Enable debug output            |
+| debug             | No       | false         | Enable debug output (shell trace, argocd debug log) |
 | env-name          | No       | dev           | Environment name               |
 | image-tag         | Yes      |               | Image tag to deploy            |
 | runner-label      | No       | ubuntu-slim   | Runner label                   |
+| wait-timeout      | No       | 600           | Seconds to wait for sync and health per app; `0` skips the wait |
 | tenant            | Yes      |               | Tenant name                    |
 
 ## Secrets
