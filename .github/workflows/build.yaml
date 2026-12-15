@@ -60,11 +60,6 @@ on:
         type: string
         default: "."
         description: "Root directory for sonar scanner"
-      env-name:
-        required: false
-        type: string
-        default: "dev"
-        description: "Environment name (not used by the build; accepted for callers that pass it to build and deploy alike)"
       runner-label:
         required: false
         type: string
