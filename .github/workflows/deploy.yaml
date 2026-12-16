@@ -24,6 +24,15 @@ on:
         type: string
         default: "dev"
         description: "Environment name"
+      github-environment:
+        required: false
+        type: string
+        default: ""
+        description: >-
+          GitHub environment the deploy job runs in; default: env-name. A repository
+          that deploys several apps should give each its own, e.g. "dev/apigateway":
+          GitHub keeps one active deployment per environment, so apps sharing one
+          mark each other's deployments inactive.
       image-tag:
         required: true
         type: string
@@ -51,7 +60,7 @@ on:
 jobs:
   deploy:
     environment:
-      name: ${{ inputs.env-name }}
+      name: ${{ inputs.github-environment || inputs.env-name }}
       url: ${{ steps.deploy.outputs.app-url }}
     runs-on: ${{ inputs.runner-label }}
     # One deploy per app and environment at a time; a newer one waits for this one.

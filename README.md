@@ -241,7 +241,22 @@ This reusable GitHub Actions workflow deploys applications using ArgoCD. It upda
    - Updates the `image.tag` parameter.
    - Waits up to `wait-timeout` seconds for each app to be synced and healthy (`argocd app wait --sync --health`); a timeout fails the job.
    - One deploy per tenant, app and environment runs at a time.
-   - Runs in the GitHub environment `env-name`, using the app's first external URL (if any) as the environment URL.
+   - Runs in the GitHub environment `github-environment` (default: `env-name`), using the app's first external URL (if any) as the environment URL.
+
+### Several apps in one repository
+
+GitHub keeps one *active* deployment per environment: a successful deploy marks the earlier ones in that environment inactive. If a monorepo deploys all its apps to `dev`, the `dev` environment shows only the app deployed last, and its link points there. Give each app its own environment with `github-environment`, named `<env>/<app>` so each stage's apps sort together:
+
+```yaml
+  deploy:
+    uses: providus/shared-github/.github/workflows/deploy.yaml@<tag>
+    with:
+      app-name: "apigateway"
+      env-name: "dev"
+      github-environment: "dev/apigateway"
+```
+
+A workflow creates a missing environment on its first run, without protection rules or secrets; only repository admins can configure them.
 
 ## Inputs
 
@@ -252,6 +267,7 @@ This reusable GitHub Actions workflow deploys applications using ArgoCD. It upda
 | argocd-version    | No       | 2.14.11       | ArgoCD binary version          |
 | debug             | No       | false         | Enable debug output (shell trace, argocd debug log) |
 | env-name          | No       | dev           | Environment name               |
+| github-environment | No      | `env-name`    | GitHub environment of the deploy job; one per app in a monorepo, e.g. `dev/apigateway` |
 | image-tag         | Yes      |               | Image tag to deploy            |
 | runner-label      | No       | ubuntu-slim   | Runner label                   |
 | wait-timeout      | No       | 600           | Seconds to wait for sync and health per app; `0` skips the wait |
