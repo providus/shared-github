@@ -241,7 +241,7 @@ This reusable GitHub Actions workflow deploys applications using ArgoCD. It upda
    - Updates the `image.tag` parameter.
    - Waits up to `wait-timeout` seconds for each app to be synced and healthy (`argocd app wait --sync --health`); a timeout fails the job.
    - One deploy per tenant, app and environment runs at a time.
-   - Runs in the GitHub environment `env-name`, using the app's first external URL (if any) as the environment URL.
+   - Runs in the GitHub environment `env-name`, or `<env-name>/<app-name>` (for example `dev/web`) when `monorepo` is `true`, using the app's first external URL (if any) as the environment URL. GitHub keeps one active deployment per environment: in a repository that deploys several apps to one environment, it would show only the app deployed last, so such repositories should set `monorepo: true`.
 
 ## Inputs
 
@@ -252,6 +252,7 @@ This reusable GitHub Actions workflow deploys applications using ArgoCD. It upda
 | argocd-version    | No       | 2.14.11       | ArgoCD binary version          |
 | debug             | No       | false         | Enable debug output (shell trace, argocd debug log) |
 | env-name          | No       | dev           | Environment name               |
+| monorepo          | No       | false         | Several apps in one repository: GitHub environment `<env-name>/<app-name>` instead of `env-name` |
 | image-tag         | Yes      |               | Image tag to deploy            |
 | runner-label      | No       | ubuntu-slim   | Runner label                   |
 | wait-timeout      | No       | 600           | Seconds to wait for sync and health per app; `0` skips the wait |
