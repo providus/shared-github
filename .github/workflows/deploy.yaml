@@ -24,6 +24,13 @@ on:
         type: string
         default: "dev"
         description: "Environment name"
+      monorepo:
+        required: false
+        type: boolean
+        default: false
+        description: >-
+          The repository deploys several apps: run each app's deploy in its own GitHub
+          environment, <env-name>/<app-name>, instead of <env-name>
       image-tag:
         required: true
         type: string
@@ -50,8 +57,11 @@ on:
 
 jobs:
   deploy:
+    # With monorepo, one GitHub environment per app: GitHub keeps one active
+    # deployment per environment, so apps sharing an environment would mark each
+    # other's deployments inactive.
     environment:
-      name: ${{ inputs.env-name }}
+      name: ${{ inputs.monorepo && format('{0}/{1}', inputs.env-name, inputs.app-name) || inputs.env-name }}
       url: ${{ steps.deploy.outputs.app-url }}
     runs-on: ${{ inputs.runner-label }}
     # One deploy per app and environment at a time; a newer one waits for this one.
