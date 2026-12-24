@@ -89,7 +89,7 @@ on:
         required: false
         type: string
         default: "Test report"
-        description: "Name of the published test report (check run) for test-target"
+        description: "Title of the test report on the run's Summary page, for test-target"
       scan-security:
         required: false
         type: string
@@ -286,19 +286,21 @@ jobs:
           if-no-files-found: ignore
           retention-days: 1
 
-      # Needs checks: write on the calling job when the default GITHUB_TOKEN is read-only.
+      # Written to the job summary, so it shows on this run's Summary page. A check run
+      #   (use-actions-summary: false) cannot be tied to a workflow run: when several runs
+      #   share a commit, GitHub files all their reports under one of them.
       #   fail-on-error is off: the exit-code check below is the one place tests fail the job.
       - name: "Show Unit Test report"
         if: ${{ !cancelled() && inputs.test-target != '' && inputs.test-report-type != '' }}
         uses: dorny/test-reporter@a43b3a5f7366b97d083190328d2c652e1a8b6aa2     # v3
         with:
           name: ${{ inputs.test-report-name }}
+          report-title: ${{ inputs.test-report-name }}
           path: test-output/reports/**/*.xml
           reporter: ${{ inputs.test-report-type }}
           fail-on-error: false
           fail-on-empty: false
-          # A check run on the commit/PR; dorny v3 otherwise writes only to the job summary.
-          use-actions-summary: false
+          use-actions-summary: true
 
       - name: "Check test result"
         if: ${{ inputs.test-target != '' }}
@@ -483,6 +485,7 @@ jobs:
         uses: dorny/test-reporter@a43b3a5f7366b97d083190328d2c652e1a8b6aa2     # v3
         with:
           name: Test report
+          report-title: Test report
           path: ${{ inputs.test-report-path }}
           reporter: ${{ inputs.test-report-type }}
-          use-actions-summary: false
+          use-actions-summary: true
