@@ -323,6 +323,7 @@ jobs:
       #   scan-security it is loaded (type=docker), scanned, and pushed afterwards.
       - uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7
         name: "Build image"
+        id: build-image
         env:
           DOCKER_BUILD_SUMMARY: true
           DOCKER_BUILD_RECORD_UPLOAD: false
@@ -391,10 +392,12 @@ jobs:
           cat trivy-fs.txt trivy-image.txt > "$report"
           size=$(wc -c < "$report")
           {
-            echo "### Security Output"
+            echo "# Security scan"
             if (( size == 0 )); then
-              echo "No $SEVERITY findings (vulnerabilities without a fix are not listed)."
+              echo "## No $SEVERITY findings"
+              echo "Vulnerabilities without a fix are not listed."
             else
+              echo "## $SEVERITY findings"
               if (( size > max )); then
                 echo "**The output is too long for this page and was cut; the log of the step \"Publish Trivy Output to Summary\" has all of it.**"
               fi
@@ -414,6 +417,13 @@ jobs:
         env:
           IMAGE: ${{ steps.prepare.outputs.image }}
         run: docker push "$IMAGE"
+
+      # Keep last: docker/build-push-action writes its "Docker Build summary" after the job's
+      #   last step, so this title lands right above it. Every section of the summary has a
+      #   "#" title with its result as "##", the sizes test-reporter and Docker always use.
+      - name: "Title for the Docker build summary"
+        if: ${{ always() && contains(fromJSON('["success", "failure"]'), steps.build-image.outcome) }}
+        run: echo "# Docker image" >> "$GITHUB_STEP_SUMMARY"
 
   # Waits for build, which detects the project and runs the test-target tests.
   #   Runs even when build fails (tests failed), so Sonar still gets the results.
