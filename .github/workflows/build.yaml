@@ -89,7 +89,7 @@ on:
         required: false
         type: string
         default: "Test report"
-        description: "Name of the published test report (check run) for test-target"
+        description: "Title of the test report on the run's Summary page, for test-target"
       scan-security:
         required: false
         type: string
@@ -286,19 +286,21 @@ jobs:
           if-no-files-found: ignore
           retention-days: 1
 
-      # Needs checks: write on the calling job when the default GITHUB_TOKEN is read-only.
+      # Written to the job summary, so it shows on this run's Summary page. A check run
+      #   (use-actions-summary: false) cannot be tied to a workflow run: when several runs
+      #   share a commit, GitHub files all their reports under one of them.
       #   fail-on-error is off: the exit-code check below is the one place tests fail the job.
       - name: "Show Unit Test report"
         if: ${{ !cancelled() && inputs.test-target != '' && inputs.test-report-type != '' }}
         uses: dorny/test-reporter@a43b3a5f7366b97d083190328d2c652e1a8b6aa2     # v3
         with:
           name: ${{ inputs.test-report-name }}
+          report-title: ${{ inputs.test-report-name }}
           path: test-output/reports/**/*.xml
           reporter: ${{ inputs.test-report-type }}
           fail-on-error: false
           fail-on-empty: false
-          # A check run on the commit/PR; dorny v3 otherwise writes only to the job summary.
-          use-actions-summary: false
+          use-actions-summary: true
 
       - name: "Check test result"
         if: ${{ inputs.test-target != '' }}
@@ -321,6 +323,7 @@ jobs:
       #   scan-security it is loaded (type=docker), scanned, and pushed afterwards.
       - uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7
         name: "Build image"
+        id: build-image
         env:
           DOCKER_BUILD_SUMMARY: true
           DOCKER_BUILD_RECORD_UPLOAD: false
@@ -342,11 +345,14 @@ jobs:
           docker images
           df -h
 
+      # TRIVY_TABLE_MODE: findings only. The default also prints a summary table, with a row
+      #   for each npm package installed in the image even when it has no findings.
       - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
         name: "Run vulnerability scanner: fs"
         if: ${{ inputs.scan-security != '' }}
         env:
           TRIVY_DISABLE_VEX_NOTICE: true
+          TRIVY_TABLE_MODE: detailed
         with:
           hide-progress: true
           ignore-unfixed: true
@@ -361,6 +367,7 @@ jobs:
         if: ${{ inputs.scan-security != '' }}
         env:
           TRIVY_DISABLE_VEX_NOTICE: true
+          TRIVY_TABLE_MODE: detailed
           TRIVY_SKIP_DB_UPDATE: true
           TRIVY_SKIP_JAVA_DB_UPDATE: true
         with:
@@ -373,20 +380,36 @@ jobs:
           scanners: vuln
           skip-setup-trivy: true
 
+      # GitHub drops a step's whole summary above 1024k. Longer output is cut at a line end
+      #   below that, and printed in full in this step's log.
       - name: "Publish Trivy Output to Summary"
         if: ${{ inputs.scan-security != '' }}
+        env:
+          SEVERITY: ${{ inputs.scan-security }}
         run: |
-          if [[ -s trivy-image.txt ]]; then
-            {
-              echo "### Security Output"
+          max=1000000
+          report="$RUNNER_TEMP/trivy-report.txt"
+          cat trivy-fs.txt trivy-image.txt > "$report"
+          size=$(wc -c < "$report")
+          {
+            echo "# Security scan"
+            if (( size == 0 )); then
+              echo "## No $SEVERITY findings"
+              echo "Vulnerabilities without a fix are not listed."
+            else
+              echo "## $SEVERITY findings"
+              if (( size > max )); then
+                echo "**The output is too long for this page and was cut; the log of the step \"Publish Trivy Output to Summary\" has all of it.**"
+              fi
               echo "<details><summary>Click to expand</summary>"
               echo ""
               echo '```terraform'
-              cat trivy-*.txt
+              if (( size > max )); then head -c "$max" "$report" | sed '$d'; else cat "$report"; fi
               echo '```'
               echo "</details>"
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if (( size > max )); then cat "$report"; fi
 
       # Only the scanned image was loaded instead of pushed.
       - name: "Push image"
@@ -394,6 +417,13 @@ jobs:
         env:
           IMAGE: ${{ steps.prepare.outputs.image }}
         run: docker push "$IMAGE"
+
+      # Keep last: docker/build-push-action writes its "Docker Build summary" after the job's
+      #   last step, so this title lands right above it. Every section of the summary has a
+      #   "#" title with its result as "##", the sizes test-reporter and Docker always use.
+      - name: "Title for the Docker build summary"
+        if: ${{ always() && contains(fromJSON('["success", "failure"]'), steps.build-image.outcome) }}
+        run: echo "# Docker image" >> "$GITHUB_STEP_SUMMARY"
 
   # Waits for build, which detects the project and runs the test-target tests.
   #   Runs even when build fails (tests failed), so Sonar still gets the results.
@@ -483,6 +513,7 @@ jobs:
         uses: dorny/test-reporter@a43b3a5f7366b97d083190328d2c652e1a8b6aa2     # v3
         with:
           name: Test report
+          report-title: Test report
           path: ${{ inputs.test-report-path }}
           reporter: ${{ inputs.test-report-type }}
-          use-actions-summary: false
+          use-actions-summary: true

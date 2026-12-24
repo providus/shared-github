@@ -107,13 +107,13 @@ When the type's own file has no version, `<project-root>/.version` is used, then
 
 ## Main Steps
 
-1. **build**: Detects the project type, version and Sonar project key (outputs for **scan-code**). If `test-target` is set, runs the tests in the Dockerfile (see [Tests in the Dockerfile](#tests-in-the-dockerfile-test-target)); failing tests stop the job before the image is built. Builds the image with buildx (passing `FRAMEWORK_VERSION` and any `build-args`) and pushes it straight to the registry. With `scan-security`, the image is loaded into Docker instead, scanned with Trivy (filesystem: vulnerabilities + secrets; image: vulnerabilities) at the given severities, the output goes to the job summary, and then it is pushed. One build per app and ref runs at a time.
+1. **build**: Detects the project type, version and Sonar project key (outputs for **scan-code**). If `test-target` is set, runs the tests in the Dockerfile (see [Tests in the Dockerfile](#tests-in-the-dockerfile-test-target)); failing tests stop the job before the image is built. Builds the image with buildx (passing `FRAMEWORK_VERSION` and any `build-args`) and pushes it straight to the registry. With `scan-security`, the image is loaded into Docker instead, scanned with Trivy (filesystem: vulnerabilities + secrets; image: vulnerabilities) at the given severities, the findings go to the job summary (cut at 1000 kB; the step's log then has all of them), and then it is pushed. One build per app and ref runs at a time.
 2. **scan-code**: Runs only when `sonar-token` is provided, after **build** (also when build failed), so it can use coverage from `test-target`. Restores the coverage from `test-target`, sets up Java 21 and runs the SonarQube scan from `sonar-root`:
    - .NET: `dotnet-sonarscanner`
    - Java: `sonar-maven-plugin` via `mvn verify`
    - Others: `sonarqube-scan-action` using `sonar-scanner-version`
 
-   Then fetches and prints the quality gate result and, if `test-report-path` is set, publishes the unit test report.
+   Then fetches and prints the quality gate result and, if `test-report-path` is set, publishes the unit test report to the job summary.
 
 ## Inputs
 
@@ -139,7 +139,7 @@ When the type's own file has no version, `<project-root>/.version` is used, then
 | test-report-path      | No       | (empty)                                       | Path to test report files; test report is published only when set, e.g. `target/surefire-reports/**/TEST-*.xml` |
 | test-report-type      | No       | (empty)                                       | Type of test report files (`dorny/test-reporter` reporter), e.g. `java-junit`; for `test-report-path` and `test-target` |
 | test-target           | No       | (empty)                                       | Dockerfile stage with the test results; runs the tests before the image build, see below |
-| test-report-name      | No       | Test report                                   | Name of the published report (check run) for `test-target` |
+| test-report-name      | No       | Test report                                   | Title of the test report on the run's Summary page, for `test-target` |
 
 ## Outputs
 
@@ -186,7 +186,7 @@ The tests run inside the image build, in the same environment as the service, an
 | `/reports/`  | Test reports, published with `test-report-type` (`**/*.xml`)            |
 | `/coverage/` | Coverage reports, restored into `sonar-root` (same relative paths) for the SonarQube scan |
 
-The `build` job builds `test-target` with `--output type=local`, publishes the reports, uploads the coverage and fails if `exit-code` is not `0`. The image build that follows uses the same builder and reuses all shared layers. The tests are not in the image as long as the service stage is the **last** stage (the default target) and does not copy from `test`.
+The `build` job builds `test-target` with `--output type=local`, publishes the reports to the job summary (the run's Summary page), uploads the coverage and fails if `exit-code` is not `0`. The image build that follows uses the same builder and reuses all shared layers. The tests are not in the image as long as the service stage is the **last** stage (the default target) and does not copy from `test`.
 
 ```dockerfile
 FROM python:3.11-slim AS base
@@ -212,7 +212,6 @@ jobs:
     uses: shared-github/.github/workflows/build.yaml@main
     permissions:
       contents: read
-      checks: write           # publishes the test report
       pull-requests: write    # SonarQube quality gate comment
     with:
       image-name: providus/tenant-api
