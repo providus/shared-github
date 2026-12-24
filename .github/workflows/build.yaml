@@ -348,9 +348,8 @@ jobs:
           ls -lh "$RUNNER_TEMP"
           df -h
 
-      # The scans keep their files (reports, vulnerability database) in runner.temp: the
-      #   workspace is the default build context, and anything new in it would make
-      #   "Push image" rebuild a "COPY . ." layer instead of pushing the scanned image.
+      # The scans keep their files (reports, vulnerability database) in runner.temp, out of
+      #   the checked-out code.
       # TRIVY_TABLE_MODE: findings only. The default also prints a summary table, with a row
       #   for each npm package installed in the image even when it has no findings.
       - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
@@ -419,25 +418,13 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           if (( size > max )); then cat "$report"; fi
 
-      # The scanned image is not in the registry yet. Same inputs and builder as "Build image",
-      #   so every layer comes from the builder's cache and only the upload is left.
-      - uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7
-        name: "Push image"
+      # Pushes the tar file that was scanned, so the pushed image is always the scanned one.
+      #   skopeo is preinstalled on GitHub's Ubuntu runners and uses the registry login above.
+      - name: "Push image"
         if: ${{ inputs.scan-security != '' }}
         env:
-          DOCKER_BUILD_SUMMARY: false
-          DOCKER_BUILD_RECORD_UPLOAD: false
-        with:
-          context: ${{ inputs.build-context }}
-          file: ${{ inputs.dockerfile }}
-          build-args: |
-            FRAMEWORK_VERSION=${{ steps.prepare.outputs.framework_version }}
-            ${{ steps.build-args.outputs.value }}
-          tags: ${{ steps.prepare.outputs.image }}
-          cache-from: type=gha
-          outputs: type=registry
-          provenance: false
-          platforms: linux/amd64
+          IMAGE: ${{ steps.prepare.outputs.image }}
+        run: skopeo copy --retry-times 3 "docker-archive:$RUNNER_TEMP/image.tar" "docker://$IMAGE"
 
       # Keep last: docker/build-push-action writes its "Docker Build summary" after the job's
       #   last step, so this title lands right above it. Every section of the summary has a
