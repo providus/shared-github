@@ -344,11 +344,14 @@ jobs:
           docker images
           df -h
 
+      # TRIVY_TABLE_MODE: findings only. The default also prints a summary table, with a row
+      #   for each npm package installed in the image even when it has no findings.
       - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
         name: "Run vulnerability scanner: fs"
         if: ${{ inputs.scan-security != '' }}
         env:
           TRIVY_DISABLE_VEX_NOTICE: true
+          TRIVY_TABLE_MODE: detailed
         with:
           hide-progress: true
           ignore-unfixed: true
@@ -363,6 +366,7 @@ jobs:
         if: ${{ inputs.scan-security != '' }}
         env:
           TRIVY_DISABLE_VEX_NOTICE: true
+          TRIVY_TABLE_MODE: detailed
           TRIVY_SKIP_DB_UPDATE: true
           TRIVY_SKIP_JAVA_DB_UPDATE: true
         with:
@@ -375,20 +379,34 @@ jobs:
           scanners: vuln
           skip-setup-trivy: true
 
+      # GitHub drops a step's whole summary above 1024k. Longer output is cut at a line end
+      #   below that, and printed in full in this step's log.
       - name: "Publish Trivy Output to Summary"
         if: ${{ inputs.scan-security != '' }}
+        env:
+          SEVERITY: ${{ inputs.scan-security }}
         run: |
-          if [[ -s trivy-image.txt ]]; then
-            {
-              echo "### Security Output"
+          max=1000000
+          report="$RUNNER_TEMP/trivy-report.txt"
+          cat trivy-fs.txt trivy-image.txt > "$report"
+          size=$(wc -c < "$report")
+          {
+            echo "### Security Output"
+            if (( size == 0 )); then
+              echo "No $SEVERITY findings (vulnerabilities without a fix are not listed)."
+            else
+              if (( size > max )); then
+                echo "**The output is too long for this page and was cut; the log of the step \"Publish Trivy Output to Summary\" has all of it.**"
+              fi
               echo "<details><summary>Click to expand</summary>"
               echo ""
               echo '```terraform'
-              cat trivy-*.txt
+              if (( size > max )); then head -c "$max" "$report" | sed '$d'; else cat "$report"; fi
               echo '```'
               echo "</details>"
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if (( size > max )); then cat "$report"; fi
 
       # Only the scanned image was loaded instead of pushed.
       - name: "Push image"
