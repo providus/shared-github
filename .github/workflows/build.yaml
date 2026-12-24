@@ -348,6 +348,9 @@ jobs:
           ls -lh "$RUNNER_TEMP"
           df -h
 
+      # The scans keep their files (reports, vulnerability database) in runner.temp: the
+      #   workspace is the default build context, and anything new in it would make
+      #   "Push image" rebuild a "COPY . ." layer instead of pushing the scanned image.
       # TRIVY_TABLE_MODE: findings only. The default also prints a summary table, with a row
       #   for each npm package installed in the image even when it has no findings.
       - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
@@ -361,7 +364,8 @@ jobs:
           ignore-unfixed: true
           severity: ${{ inputs.scan-security }}
           scan-type: fs
-          output: trivy-fs.txt
+          output: ${{ runner.temp }}/trivy-fs.txt
+          cache-dir: ${{ runner.temp }}/trivy-cache
           scanners: vuln,secret
           skip-setup-trivy: true
 
@@ -379,7 +383,8 @@ jobs:
           ignore-unfixed: true
           severity: ${{ inputs.scan-security }}
           scan-type: image
-          output: trivy-image.txt
+          output: ${{ runner.temp }}/trivy-image.txt
+          cache-dir: ${{ runner.temp }}/trivy-cache
           scanners: vuln
           skip-setup-trivy: true
 
@@ -392,7 +397,7 @@ jobs:
         run: |
           max=1000000
           report="$RUNNER_TEMP/trivy-report.txt"
-          cat trivy-fs.txt trivy-image.txt > "$report"
+          cat "$RUNNER_TEMP/trivy-fs.txt" "$RUNNER_TEMP/trivy-image.txt" > "$report"
           size=$(wc -c < "$report")
           {
             echo "# Security scan"
