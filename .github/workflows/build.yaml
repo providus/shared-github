@@ -318,9 +318,11 @@ jobs:
           fi
           echo "Unit tests passed"
 
-      # Without scan-security the image goes straight to the registry (type=registry), so it
-      #   is never also loaded into the local Docker daemon: half the disk space. With
-      #   scan-security it is loaded (type=docker), scanned, and pushed afterwards.
+      # Without scan-security the image goes straight to the registry (type=registry). With
+      #   scan-security it is written to a tar file, scanned, and pushed afterwards. It is never
+      #   loaded into the local Docker daemon: the loaded image, the daemon's export of it for
+      #   Trivy and Trivy's copy of that export are three more unpacked copies, and a runner's
+      #   disk is too small for those with an image of a few GB.
       - uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7
         name: "Build image"
         id: build-image
@@ -336,13 +338,14 @@ jobs:
           tags: ${{ steps.prepare.outputs.image }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-          outputs: ${{ inputs.scan-security != '' && 'type=docker' || 'type=registry' }}
+          outputs: ${{ inputs.scan-security != '' && format('type=docker,dest={0}/image.tar', runner.temp) || 'type=registry' }}
           platforms: linux/amd64
 
-      - name: "Debug: images and disk"
+      - name: "Debug: image and disk"
         if: ${{ inputs.debug }}
         run: |
-          docker images
+          docker buildx du | tail -4
+          ls -lh "$RUNNER_TEMP"
           df -h
 
       # TRIVY_TABLE_MODE: findings only. The default also prints a summary table, with a row
@@ -371,7 +374,7 @@ jobs:
           TRIVY_SKIP_DB_UPDATE: true
           TRIVY_SKIP_JAVA_DB_UPDATE: true
         with:
-          image-ref: ${{ steps.prepare.outputs.image }}
+          input: ${{ runner.temp }}/image.tar
           hide-progress: true
           ignore-unfixed: true
           severity: ${{ inputs.scan-security }}
@@ -411,12 +414,25 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           if (( size > max )); then cat "$report"; fi
 
-      # Only the scanned image was loaded instead of pushed.
-      - name: "Push image"
+      # The scanned image is not in the registry yet. Same inputs and builder as "Build image",
+      #   so every layer comes from the builder's cache and only the upload is left.
+      - uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7
+        name: "Push image"
         if: ${{ inputs.scan-security != '' }}
         env:
-          IMAGE: ${{ steps.prepare.outputs.image }}
-        run: docker push "$IMAGE"
+          DOCKER_BUILD_SUMMARY: false
+          DOCKER_BUILD_RECORD_UPLOAD: false
+        with:
+          context: ${{ inputs.build-context }}
+          file: ${{ inputs.dockerfile }}
+          build-args: |
+            FRAMEWORK_VERSION=${{ steps.prepare.outputs.framework_version }}
+            ${{ steps.build-args.outputs.value }}
+          tags: ${{ steps.prepare.outputs.image }}
+          cache-from: type=gha
+          outputs: type=registry
+          provenance: false
+          platforms: linux/amd64
 
       # Keep last: docker/build-push-action writes its "Docker Build summary" after the job's
       #   last step, so this title lands right above it. Every section of the summary has a
