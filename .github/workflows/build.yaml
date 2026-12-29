@@ -37,6 +37,11 @@ on:
         required: true
         type: string
         description: "Name of the image, format quay.io/providus/tenant-service or just providus/tenant-service"
+      push:
+        required: false
+        type: boolean
+        default: true
+        description: "Push the image to the registry; false only builds (and scans) it, e.g. for pull requests"
       tag-suffix:
         required: false
         type: string
@@ -323,6 +328,7 @@ jobs:
       #   loaded into the local Docker daemon: the loaded image, the daemon's export of it for
       #   Trivy and Trivy's copy of that export are three more unpacked copies, and a runner's
       #   disk is too small for those with an image of a few GB.
+      #   With push: false and no scan the result stays in the build cache (type=cacheonly).
       - uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7
         name: "Build image"
         id: build-image
@@ -338,7 +344,7 @@ jobs:
           tags: ${{ steps.prepare.outputs.image }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-          outputs: ${{ inputs.scan-security != '' && format('type=docker,dest={0}/image.tar', runner.temp) || 'type=registry' }}
+          outputs: ${{ inputs.scan-security != '' && format('type=docker,dest={0}/image.tar', runner.temp) || (inputs.push && 'type=registry' || 'type=cacheonly') }}
           platforms: linux/amd64
 
       - name: "Debug: image and disk"
@@ -421,7 +427,7 @@ jobs:
       # Pushes the tar file that was scanned, so the pushed image is always the scanned one.
       #   skopeo is preinstalled on GitHub's Ubuntu runners and uses the registry login above.
       - name: "Push image"
-        if: ${{ inputs.scan-security != '' }}
+        if: ${{ inputs.push && inputs.scan-security != '' }}
         env:
           IMAGE: ${{ steps.prepare.outputs.image }}
         run: skopeo copy --retry-times 3 "docker-archive:$RUNNER_TEMP/image.tar" "docker://$IMAGE"
