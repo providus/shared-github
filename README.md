@@ -103,11 +103,11 @@ This reusable GitHub Actions workflow builds, scans, and pushes Docker images fo
 | PHP     | `composer*.json`             | `version` in `composer.json`      |                                                   |
 | Unknown | anything else (e.g. Go)      | `.version` file                   |                                                   |
 
-When the type's own file has no version, `<project-root>/.version` is used, then `sonar.projectVersion` from `<sonar-root>/sonar-project.properties`; the `version` input overrides all of them. No version at all fails the build. The SonarQube project key is read from `sonar.projectKey` in `<sonar-root>/sonar-project.properties`, or for .NET from `SonarQube.Analysis.xml`.
+When the type's own file has no version, `<project-root>/.version` is used, then `sonar.projectVersion` from `<sonar-root>/sonar-project.properties`; the `version` input overrides all of them. No version at all fails the build, unless the `tag` input is set. A tag that does not change between commits is overwritten, and a deploy of the same tag does not roll the app out. The SonarQube project key is read from `sonar.projectKey` in `<sonar-root>/sonar-project.properties`, or for .NET from `SonarQube.Analysis.xml`.
 
 ## Main Steps
 
-1. **build**: Detects the project type, version and Sonar project key (outputs for **scan-code**). If `test-target` is set, runs the tests in the Dockerfile (see [Tests in the Dockerfile](#tests-in-the-dockerfile-test-target)); failing tests stop the job before the image is built. Builds the image with buildx (passing `FRAMEWORK_VERSION` and any `build-args`) and pushes it straight to the registry. With `scan-security`, the image is written to a tar file instead, scanned with Trivy (filesystem: vulnerabilities + secrets; image: vulnerabilities) at the given severities, the findings go to the job summary (cut at 1000 kB; the step's log then has all of them), and then it is pushed. One build per app and ref runs at a time.
+1. **build**: Detects the project type, version and Sonar project key (outputs for **scan-code**). If `test-target` is set, runs the tests in the Dockerfile (see [Tests in the Dockerfile](#tests-in-the-dockerfile-test-target)); failing tests stop the job before the image is built. Builds the image with buildx (passing `FRAMEWORK_VERSION` and any `build-args`) and pushes it straight to the registry. With `scan-security`, the image is written to a tar file instead, scanned with Trivy (filesystem: vulnerabilities + secrets; image: vulnerabilities) at the given severities, the findings go to the job summary (cut at 1000 kB; the step's log then has all of them), and then it is pushed. With `push: false` the image is built (and scanned) but not pushed, e.g. for pull requests. One build per app and ref runs at a time.
 2. **scan-code**: Runs only when `sonar-token` is provided, after **build** (also when build failed), so it can use coverage from `test-target`. Restores the coverage from `test-target`, sets up Java 21 and runs the SonarQube scan from `sonar-root`:
    - .NET: `dotnet-sonarscanner`
    - Java: `sonar-maven-plugin` via `mvn verify`
@@ -127,7 +127,7 @@ When the type's own file has no version, `<project-root>/.version` is used, then
 | cr-host               | No       | docker.io                                     | Container registry hostname                      |
 | cr-login              | No       | providus                                      | Username for container registry                  |
 | debug                 | No       | false                                         | Print extra diagnostics (local images, disk usage) |
-| dockerfile            | No       | Dockerfile                                    | Path to Dockerfile                               |
+| tag                   | No       | (`<version>-<short sha>`)                     | Image tag to use instead of the generated one; `tag-suffix` is still added. With it, no version is required |\n| dockerfile            | No       | Dockerfile                                    | Path to Dockerfile                               |
 | env-name              | No       | dev                                           | Not used by the build; accepted so callers can pass the same value to build and deploy |
 | image-name            | Yes      |                                               | Name of the image, e.g. `quay.io/providus/tenant-service` or `providus/tenant-service` |
 | runner-label          | No       | ubuntu-24.04                                  | Runner label                                     |
@@ -135,6 +135,7 @@ When the type's own file has no version, `<project-root>/.version` is used, then
 | sonar-host            | No       | https://sonarqube.infra.providus.rs/          | SonarQube server address                         |
 | sonar-root            | No       | .                                             | Root directory for Sonar scanner (location of `sonar-project.properties`) |
 | sonar-scanner-version | No       | 8.5.0.16571                                   | Sonar scanner version (generic scan only)        |
+| push                  | No       | true                                          | Push the image; `false` only builds (and scans) it. `image-tag` is still set |
 | tag-suffix            | No       | (empty)                                       | Suffix added to the image tag, e.g. `-SEED` results in: `providus/tenant-service:1.0-abc1234-SEED` |
 | test-report-path      | No       | (empty)                                       | Path to test report files; test report is published only when set, e.g. `target/surefire-reports/**/TEST-*.xml` |
 | test-report-type      | No       | (empty)                                       | Type of test report files (`dorny/test-reporter` reporter), e.g. `java-junit`; for `test-report-path` and `test-target` |
@@ -145,7 +146,7 @@ When the type's own file has no version, `<project-root>/.version` is used, then
 
 | Name      | Description                                |
 |-----------|--------------------------------------------|
-| image-tag | Built image tag (`<version>-<short sha>`, without `tag-suffix`) |
+| image-tag | Built image tag (`tag`, else `<version>-<short sha>`; without `tag-suffix`) |
 
 ## Secrets
 

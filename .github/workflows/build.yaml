@@ -28,6 +28,11 @@ on:
         type: string
         default: ""
         description: "Image version; overrides the detected one"
+      tag:
+        required: false
+        type: string
+        default: ""
+        description: "Image tag to use instead of <version>-<short sha>; tag-suffix is still added. With it, no version is required"
       dockerfile:
         required: false
         type: string
@@ -37,6 +42,11 @@ on:
         required: true
         type: string
         description: "Name of the image, format quay.io/providus/tenant-service or just providus/tenant-service"
+      push:
+        required: false
+        type: boolean
+        default: true
+        description: "Push the image to the registry; false only builds (and scans) it, e.g. for pull requests"
       tag-suffix:
         required: false
         type: string
@@ -100,7 +110,7 @@ on:
         description: "Additional build arguments for docker build separated by semicolon (;), e.g., ARG1=value1;ARG2=value2"
     outputs:
       image-tag:
-        description: 'Built image tag with version and commit SHA'
+        description: 'Built image tag: the tag input, else version and commit SHA'
         value: ${{ jobs.build.outputs.image-tag }}
     secrets:
       cr-pass:
@@ -138,6 +148,7 @@ jobs:
           PROJECT_ROOT: ${{ inputs.project-root || inputs.build-context }}
           SONAR_ROOT: ${{ inputs.sonar-root }}
           VERSION_INPUT: ${{ inputs.version }}
+          TAG_INPUT: ${{ inputs.tag }}
           SONAR_TOKEN: ${{ secrets.sonar-token }}
           CR_HOST: ${{ inputs.cr-host }}
           IMAGE_NAME: ${{ inputs.image-name }}
@@ -183,13 +194,15 @@ jobs:
           if [[ -z "$version" && -f "$root/.version" ]]; then version=$(tr -d '[:space:]' < "$root/.version"); fi
           if [[ -z "$version" ]]; then version=$(sonar_prop sonar.projectVersion); fi
           if [[ -n "$VERSION_INPUT" ]]; then version=$VERSION_INPUT; fi
+          # With the tag input, a project without a version is versioned by its tag (Sonar).
+          if [[ -z "$version" ]]; then version=$TAG_INPUT; fi
           if [[ -z "$version" ]]; then
             echo "::error::No version for $root: set the version input, or add .version or sonar.projectVersion"
             exit 1
           fi
           if [[ -z "$sonar_project" ]]; then sonar_project=$(sonar_prop sonar.projectKey); fi
 
-          tag="${version}-${GITHUB_SHA::7}"
+          tag=${TAG_INPUT:-"${version}-${GITHUB_SHA::7}"}
           {
             echo "type=$type"
             echo "version=$version"
@@ -323,6 +336,7 @@ jobs:
       #   loaded into the local Docker daemon: the loaded image, the daemon's export of it for
       #   Trivy and Trivy's copy of that export are three more unpacked copies, and a runner's
       #   disk is too small for those with an image of a few GB.
+      #   With push: false and no scan the result stays in the build cache (type=cacheonly).
       - uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7
         name: "Build image"
         id: build-image
@@ -338,7 +352,7 @@ jobs:
           tags: ${{ steps.prepare.outputs.image }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-          outputs: ${{ inputs.scan-security != '' && format('type=docker,dest={0}/image.tar', runner.temp) || 'type=registry' }}
+          outputs: ${{ inputs.scan-security != '' && format('type=docker,dest={0}/image.tar', runner.temp) || (inputs.push && 'type=registry' || 'type=cacheonly') }}
           platforms: linux/amd64
 
       - name: "Debug: image and disk"
@@ -421,7 +435,7 @@ jobs:
       # Pushes the tar file that was scanned, so the pushed image is always the scanned one.
       #   skopeo is preinstalled on GitHub's Ubuntu runners and uses the registry login above.
       - name: "Push image"
-        if: ${{ inputs.scan-security != '' }}
+        if: ${{ inputs.push && inputs.scan-security != '' }}
         env:
           IMAGE: ${{ steps.prepare.outputs.image }}
         run: skopeo copy --retry-times 3 "docker-archive:$RUNNER_TEMP/image.tar" "docker://$IMAGE"
