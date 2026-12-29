@@ -28,6 +28,11 @@ on:
         type: string
         default: ""
         description: "Image version; overrides the detected one"
+      tag:
+        required: false
+        type: string
+        default: ""
+        description: "Image tag to use instead of <version>-<short sha>; tag-suffix is still added. With it, no version is required"
       dockerfile:
         required: false
         type: string
@@ -105,7 +110,7 @@ on:
         description: "Additional build arguments for docker build separated by semicolon (;), e.g., ARG1=value1;ARG2=value2"
     outputs:
       image-tag:
-        description: 'Built image tag with version and commit SHA'
+        description: 'Built image tag: the tag input, else version and commit SHA'
         value: ${{ jobs.build.outputs.image-tag }}
     secrets:
       cr-pass:
@@ -143,6 +148,7 @@ jobs:
           PROJECT_ROOT: ${{ inputs.project-root || inputs.build-context }}
           SONAR_ROOT: ${{ inputs.sonar-root }}
           VERSION_INPUT: ${{ inputs.version }}
+          TAG_INPUT: ${{ inputs.tag }}
           SONAR_TOKEN: ${{ secrets.sonar-token }}
           CR_HOST: ${{ inputs.cr-host }}
           IMAGE_NAME: ${{ inputs.image-name }}
@@ -188,13 +194,15 @@ jobs:
           if [[ -z "$version" && -f "$root/.version" ]]; then version=$(tr -d '[:space:]' < "$root/.version"); fi
           if [[ -z "$version" ]]; then version=$(sonar_prop sonar.projectVersion); fi
           if [[ -n "$VERSION_INPUT" ]]; then version=$VERSION_INPUT; fi
+          # With the tag input, a project without a version is versioned by its tag (Sonar).
+          if [[ -z "$version" ]]; then version=$TAG_INPUT; fi
           if [[ -z "$version" ]]; then
             echo "::error::No version for $root: set the version input, or add .version or sonar.projectVersion"
             exit 1
           fi
           if [[ -z "$sonar_project" ]]; then sonar_project=$(sonar_prop sonar.projectKey); fi
 
-          tag="${version}-${GITHUB_SHA::7}"
+          tag=${TAG_INPUT:-"${version}-${GITHUB_SHA::7}"}
           {
             echo "type=$type"
             echo "version=$version"
